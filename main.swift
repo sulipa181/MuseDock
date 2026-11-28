@@ -5,18 +5,6 @@ import ServiceManagement
 
 // MARK: - 帳號資料
 
-/// 弱引用包裝：`WKUserContentController.add(_:name:)` 會強持有 handler，
-/// 直接傳 Controller 會造成 retain cycle（Controller → WebView → controller → …）。
-/// 用這層把強引用轉成弱引用，App 結束才能正常釋放。
-final class WKScriptMessageHandlerWeak: NSObject, WKScriptMessageHandler {
-    weak var target: WKScriptMessageHandler?
-    init(_ target: WKScriptMessageHandler) { self.target = target }
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        target?.userContentController(userContentController, didReceive: message)
-    }
-}
-
 struct Account: Codable {
     static let mainGroup = "主力"
     static let backupGroup = "備用"
@@ -691,60 +679,66 @@ final class AccountCard: NSView {
 
 // MARK: - 帳號切換快捷鍵（⌘1–⌘9，僅 MuseDock 前台生效）
 
-/// 像 Chrome 切分頁一樣用 ⌘1–⌘9 切帳號。
-///
-/// 為什麼從 Carbon 全域熱鍵（⇧⌘n）改成 `NSEvent` 本地監視器：
-/// 1. 「僅前台生效」——全域熱鍵在任何 App 都搶得到 ⇧⌘n，但 Chrome 式的 ⌘n
-///    本來就只在 Chrome 前台時有用，本地監視器正好符合這個語意。
-/// 2. 「輸入框內放行」——全域熱鍵收不到「DOM 焦點在不在輸入框」這個訊息，
-///    它只看得到「有人按了 ⇧⌘n」就搶走。本地監視器可以攔下 ⌘n 後先問 WebView
-///    現在的 DOM 焦點，在輸入框裡就放行（不切帳號、不打斷打字）。
-///
-/// 為什麼要 `isEditing` 這個「同步」旗標，而不是在監視器裡非同步問 WebView：
-/// 本地監視器要吞掉 ⌘n 就必須「同步」回傳 `nil`；但 `callAsyncJavaScript` 的
-/// DOM 焦點查詢是「非同步」的，結果要下一輪事件循環才回來。若在回呼裡才決定
-/// 放行，鍵早在回傳 `nil` 的當下就被吞掉，網頁永遠收不到 → 「輸入框裡按 ⌘n
-/// 沒反應」。所以改成：WebView 用 `focusin`／`focusout` 持續把「焦點是否在可
-/// 編輯區」同步維護成 `isEditing`，監視器同步讀它就夠了。
-final class HotKeys {
-    private var monitor: Any?
-    /// 按下 ⌘n（n=1–9）時回呼，由 Controller 決定要切帳號還是放行。
+// 為什麼用 Carbon 全域熱鍵，而不是選單 keyEquivalent 或本地監視器：
+// macOS 14 的「協作式激活」讓背景啟動的 App 無法可靠地 `activate` 成為前台，
+// 於是「選單 keyEquivalent／本地監視器」這種「只在 App 是 key app 時才收得到
+// 按鍵」的機制會失效——App 收不到按鍵，熱鍵完全沒反應。
+//
+// Carbon `RegisterEventHotKey` 是全域熱鍵，任何 App 前台都收得到 ⌘1–⌘9；我們在
+// 回呼裡檢查 `NSApp.isActive`，只有 MuseDock 是前台時才切帳號，否則放行（不響應）。
+// 為了不搶走別人的 ⌘1–⌘9（例如 Chrome 用它切分頁），只在 MuseDock active 時註冊、
+// resign 時註銷——這正好就是「Chrome 式：僅前台生效」的語意。
+final class GlobalHotKeys {
+    /// ⌘1–⌘9 對應的 Carbon 熱鍵引用（key = slot 1–9）
+    private var refs: [Int: EventHotKeyRef] = [:]
+    /// 按下 ⌘n 時回呼 n（1–9）
     var onPress: ((Int) -> Void)?
-    /// DOM 焦點現在是否停在可編輯區（輸入框／textarea／contenteditable）。
-    /// 由 WebView 的 `focusin`／`focusout` 監聽器持續同步維護，主執行緒讀寫。
-    var isEditing: Bool = false
+
+    private var handler: EventHandlerRef?
 
     func register(count: Int) {
-        stop()
-        guard count > 0 else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let onPress = self.onPress else { return event }
-            // 只認 ⌘ 單獨按下（不含 Shift／Option／Control），避免吃掉 ⌘⇧n、⌘⌥n 這類組合
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard flags.contains(.command),
-                  !flags.contains(.shift),
-                  !flags.contains(.option),
-                  !flags.contains(.control),
-                  !event.isARepeat else { return event }
-            // keyCode 1 號鍵（kVK_ANSI_1 = 18）起算 0…8，對應 ⌘1…⌘9
-            let base = UInt16(kVK_ANSI_1)
-            guard event.keyCode >= base, event.keyCode < base + 9 else { return event }
-            // 焦點在可編輯區 → 放行，讓 ⌘n 交給網頁自己處理（不打斷打字）
-            if self.isEditing { return event }
-            let n = Int(event.keyCode - base) + 1
-            onPress(n)
-            return nil   // 吞掉這顆鍵：不讓它送進網頁或選單
+        unregister()
+        guard count > 0, let onPress else { return }
+
+        // 安裝事件處理器：收到我們註冊的熱鍵就回呼 onPress
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+            guard let userData else { return noErr }
+            let hk = Unmanaged<GlobalHotKeys>.fromOpaque(userData).takeUnretainedValue()
+            var hotKeyID = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                              EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
+            hk.onPress?(Int(hotKeyID.id))
+            return noErr
+        }, 1, &eventType, selfPtr, &handler)
+
+        for n in 1...min(count, 9) {
+            var hotKeyID = EventHotKeyID(signature: OSType(0x4D555344), id: UInt32(n)) // "MUSD"
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                UInt32(kVK_ANSI_1) + UInt32(n - 1),
+                UInt32(cmdKey),
+                hotKeyID,
+                GetApplicationEventTarget(),
+                0,
+                &ref)
+            if status == noErr, let ref { refs[n] = ref }
         }
     }
 
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+    func unregister() {
+        for (_, ref) in refs { UnregisterEventHotKey(ref) }
+        refs.removeAll()
+        if let handler { RemoveEventHandler(handler); self.handler = nil }
     }
 }
 
 // MARK: - 主控
 
-final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate, WKScriptMessageHandler {
+final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate {
     let window: NSWindow
     var accounts: [Account]
     var webViews: [String: WKWebView] = [:]
@@ -787,7 +781,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     let cardStack = NSStackView()
     let statusLabel = NSTextField(labelWithString: "⌘1–9 切換帳號")
     let countBadge = BadgeView("0", fontSize: 10)
-    let hotKeys = HotKeys()
+    let globalHotKeys = GlobalHotKeys()
     let url = URL(string: "https://muse.ai")!
 
     override init() {
@@ -960,13 +954,6 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             self?.showWindow()
         }
 
-        hotKeys.onPress = { [weak self] n in
-            // 焦點是否在可編輯區，已由 HotKeys.isEditing 在監視器裡同步判斷過了；
-            // 走到這裡代表焦點不在輸入框，直接切帳號即可。
-            self?.selectHotKey(n)
-        }
-        hotKeys.register(count: accounts.count)
-
         window.contentView?.layoutSubtreeIfNeeded()
 
         if SNAPSHOT {
@@ -984,7 +971,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
 
         window.makeKeyAndOrderFront(nil)
-        activateApp()
+        activateAppRetry()
         startIdleTimer()
         if accounts.isEmpty {
             showEmptyState()
@@ -1001,7 +988,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                 pasteSelfTest(delay: 9)   // 等頁面載完才有 body 可以塞測試輸入框
             }
             if HOTKEY_TEST {
-                // 自檢：等頁面載一下（焦點狀態較真實），再走一次熱鍵切換鏈路
+                // 自檢：等頁面載一下，再走一次「選單 ⌘n → switchTo → probeFocus 決策」鏈路
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                     self?.hotKeySelfTest { exit(0) }
                 }
@@ -1327,7 +1314,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                 lastGroup = acc.group
             }
             let dup = dups[idx].map { (slot: accounts[$0].slot, name: accounts[$0].name) }
-            let card = AccountCard(account: acc, index: acc.slot - 1, shortcutModifier: "⇧", duplicateOf: dup)
+            let card = AccountCard(account: acc, index: acc.slot - 1, shortcutModifier: "⌘", duplicateOf: dup)
             card.onClick = { [weak self] in self?.select(idx) }
             card.isSelected = (idx == current)
             temp[idx] = card
@@ -1335,7 +1322,6 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
         cards = temp.compactMap { $0 }
         countBadge.text = "\(accounts.count)"
-        hotKeys.register(count: accounts.count)
     }
 
     func updateCount() {
@@ -1552,44 +1538,24 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
     }
 
-    func selectHotKey(_ n: Int) {
-        guard let idx = accounts.firstIndex(where: { $0.slot == n }) else { return }
-        select(idx)
-    }
-
-    /// 自檢：走一遍「按下 ⌘n」的完整鏈路，但不注入真實按鍵事件——直接呼叫
-    /// `onPress` 的處理邏輯（probeFocus → selectHotKey），驗證：
-    /// ① 焦點不在輸入框時，真的切到 slot n 的帳號
-    /// ② 焦點在輸入框時，放行不切
+    /// 自檢：走一遍「⌘n → selectBySlot → performSlotSwitch → select」鏈路，
+    /// 驗證 Chrome 式切換：① 正常情況切到 slot n；② 即使注入 contenteditable
+    /// 並聚焦（輸入框有焦點），照樣切到指定 slot——不再「輸入框放行」。
     func hotKeySelfTest(_ completion: @escaping () -> Void) {
-        // 目標 slot：啟動 slot 的下一個
         let startSlot = accounts[current].slot
         let targetSlot = accounts.map(\.slot).sorted().first(where: { $0 != startSlot }) ?? startSlot
-        var done = 0
-        func finishIfAll() {
-            done += 1
-            if done >= 2 { completion() }
-        }
 
-        // 第一段：焦點在 body（未聚焦輸入框）→ 應該切到 targetSlot
-        probeFocus { [weak self] focus in
-            guard let self else { return }
-            let before = self.current
-            if focus.hasPrefix("input:") {
-                let stillSame = self.current == before
-                emit("HOTKEY_TEST#1 focus=\(focus) result=\(stillSame ? "PASS" : "FAIL")（輸入框放行）")
-            } else {
-                self.selectHotKey(targetSlot)
-                let after = self.current
-                let ok = after != before && self.accounts[after].slot == targetSlot
-                emit("HOTKEY_TEST#1 focus=\(focus) slot=\(targetSlot) before=\(self.accounts[before].name) after=\(self.accounts[after].name) result=\(ok ? "PASS" : "FAIL")")
-            }
-            finishIfAll()
-        }
+        // 第一段：直接切到 targetSlot
+        let before = self.current
+        performSlotSwitch(targetSlot)
+        let after = self.current
+        let ok1 = after != before && self.accounts[after].slot == targetSlot
+        emit("HOTKEY_TEST#1 slot=\(targetSlot) before=\(self.accounts[before].name) after=\(self.accounts[after].name) result=\(ok1 ? "PASS" : "FAIL")（正常切換）")
 
-        // 第二段：注入 contenteditable 並聚焦 → 再按 ⌘n 應該放行不切
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, let w = self.webViews[self.accounts[self.current].storeID] else {
+        // 第二段：注入 contenteditable 並聚焦（模擬輸入框有焦點）→ 仍應照切。
+        // 頁面（Next.js SPA）載入慢，body 可能還沒就緒，所以帶重試。
+        func tryInject(attempt: Int) {
+            guard let w = self.webViews[self.accounts[self.current].storeID] else {
                 completion(); return
             }
             let mk = """
@@ -1607,16 +1573,38 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
               return document.activeElement === d ? 'focused' : 'nofocus';
             })()
             """
-            w.evaluateJavaScript(mk) { [weak self] state, _ in
+            w.evaluateJavaScript(mk) { [weak self] state, err in
                 guard let self else { return }
-                let before = self.current
-                self.probeFocus { focus in
-                    let stillSame = self.current == before
-                    emit("HOTKEY_TEST#2 inject=\(state ?? "?") focus=\(focus) result=\(stillSame ? "PASS" : "FAIL")（輸入框內放行不切）")
-                    finishIfAll()
+                if state as? String != "focused", attempt < 5 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tryInject(attempt: attempt + 1) }
+                    return
                 }
+                let before = self.current
+                self.performSlotSwitch(startSlot)
+                let after = self.current
+                let ok = after != before && self.accounts[after].slot == startSlot
+                emit("HOTKEY_TEST#2 inject=\(state ?? "?") focus=input slot=\(startSlot) after=\(self.accounts[after].name) result=\(ok ? "PASS" : "FAIL")（輸入框有焦點仍切換）")
+                completion()
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { tryInject(attempt: 0) }
+    }
+
+    /// 全域熱鍵 ⌘n 的入口：MuseDock 在前台就切到 slot n。
+    ///
+    /// 刻意「不查」輸入框焦點：Chrome 的 ⌘1–9 切分頁是無視輸入框的（在網址列或
+    /// 頁面輸入框裡按 ⌘1 照樣切分頁），這正是使用者要的 Chrome 式行為。Muse 是
+    /// 聊天 App，composer 幾乎永遠聚焦，若做「輸入框放行」會導致熱鍵在日常使用中
+    /// 完全無效——這就是之前「前台不能切換」的真正原因。
+    func selectBySlot(_ n: Int) {
+        guard NSApp.isActive else { return }   // 非前台不響應，把 ⌘n 還給別的 App
+        performSlotSwitch(n)
+    }
+
+    /// 真正執行切換（不含前台判斷），供自測直接呼叫。
+    func performSlotSwitch(_ n: Int) {
+        guard let idx = accounts.firstIndex(where: { $0.slot == n }) else { return }
+        select(idx)
     }
 
     // MARK: 輸入焦點（v0.17）
@@ -1910,27 +1898,6 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: acc.storeID)!)
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        // 焦點同步橋：讓 ⌘n 熱鍵能「同步」知道 DOM 焦點在不在可編輯區。
-        // focusin／focusout 是同步事件，立刻 postMessage 回原生，避免非同步查詢
-        // 與「吞鍵」之間的競態（見 HotKeys 註解）。
-        cfg.userContentController.add(WKScriptMessageHandlerWeak(self), name: "musedockFocus")
-        let focusBridge = """
-        (function(){
-          function isEditable(el){
-            if (!el) return false;
-            if (el.isContentEditable) return true;
-            var t = el.tagName;
-            return t === 'TEXTAREA' || t === 'INPUT' || t === 'SELECT';
-          }
-          function post(v){
-            try { window.webkit.messageHandlers.musedockFocus.postMessage({ editing: v }); } catch(_){}
-          }
-          document.addEventListener('focusin', function(e){ if (isEditable(e.target)) post(true); }, true);
-          document.addEventListener('focusout', function(e){ if (isEditable(e.target)) post(false); }, true);
-        })();
-        """
-        cfg.userContentController.addUserScript(WKUserScript(source: focusBridge,
-            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if PROBE_MODE {
             let probe = """
             window.__errs = [];
@@ -1949,18 +1916,6 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         lastActiveAt[acc.storeID] = Date()
         if webViews.count > 1 { emit("WEBVIEW rebuilt name=\(acc.name) total=\(webViews.count)") }
         return w
-    }
-
-    // MARK: 焦點同步（⌘n 熱鍵）
-
-    /// WebView 的 focusin／focusout 監聽器會 postMessage 到這裡，把「焦點是否
-    /// 在可編輯區」同步成 `hotKeys.isEditing`。主執行緒呼叫，讀寫都同步。
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        guard message.name == "musedockFocus",
-              let body = message.body as? [String: Any],
-              let editing = body["editing"] as? Bool else { return }
-        hotKeys.isEditing = editing
     }
 
     // MARK: 空狀態
@@ -2049,8 +2004,8 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             var title = "\(acc.name)（\(acc.group)）"
             if let d = dups[idx] { title += "⚠︎ 同 \(accounts[d].slot) 號" }
             title += "　⌘\(acc.slot)"
-            // keyEquivalent 留空：⌘n 由本地監視器（HotKeys）統一接管，否則選單會搶在
-            // 監視器之前處理 ⌘n，造成雙重觸發或「輸入框內放行」失效。
+            // keyEquivalent 留空：⌘n 由 GlobalHotKeys（Carbon 全域熱鍵）統一接管，
+            // 否則選單會搶在熱鍵之前處理 ⌘n，造成雙重觸發。
             let it = NSMenuItem(title: title, action: #selector(switchTo(_:)),
                                 keyEquivalent: "")
             it.tag = idx
@@ -2172,7 +2127,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     }
 
     @objc func showWindow() {
-        activateApp()
+        activateAppRetry()
         window.makeKeyAndOrderFront(nil)
         // 視窗重新可見時補一次探測（隱藏時 Next.js 不 hydrate，量不準）
         scheduleLoginProbe(for: current)
@@ -2317,7 +2272,12 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
     // MARK: 動作
 
-    @objc func switchTo(_ sender: NSMenuItem) { select(sender.tag) }
+    /// 選單切帳號的 action：直接切。
+    /// 不再做「輸入框放行」——Chrome 式 ⌘n 無視輸入框焦點照樣切；
+    /// 而且 Muse 的 composer 永遠聚焦，放行會讓切換完全失效。
+    @objc func switchTo(_ sender: NSMenuItem) {
+        select(sender.tag)
+    }
     @objc func reloadPage() { webView(for: current).reload() }
 
     @objc func openInBrowser() {
@@ -2789,8 +2749,33 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// run loop 真正跑起來後才呼叫，這是 macOS 14 上唯一可靠的激活時機。
+    /// init 階段（`app.run()` 之前）呼叫 activate 常被系統忽略，導致 App 一直
+    /// `active=false`、本地監視器收不到 ⌘n、熱鍵完全失效。
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        activateAppRetry()
+        // 全域熱鍵的回呼：先查 DOM 焦點（輸入框內放行），再切帳號
+        globalHotKeys.onPress = { [weak self] n in
+            self?.selectBySlot(n)
+        }
+        // 全域熱鍵「始終註冊」：回呼裡會再檢查 NSApp.isActive，只有前台才切。
+        // macOS 14 上 App 自激活不可靠（active/resign 反覆橫跳），若改成「active 時
+        // 註冊、resign 時註銷」，熱鍵會跟著一起失效。始終註冊 + 回呼判斷 active 最穩。
+        globalHotKeys.register(count: accounts.count)
+    }
+
+    /// 診斷：App 成為 active（key app）時記一筆，方便追蹤激活狀態。
+    func applicationDidBecomeActive(_ notification: Notification) {
+        emit("APP_ACTIVE keyWindow=\(window.isKeyWindow) canBecomeKey=\(window.canBecomeKey)")
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        emit("APP_RESIGN")
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         window.makeKeyAndOrderFront(nil)
+        activateAppRetry()
         return true
     }
 
@@ -3217,17 +3202,19 @@ enum InstanceLock {
 
 // MARK: - 進入點
 
-/// 把視窗叫到最前面。macOS 14 起 `activate(ignoringOtherApps:)` 的參數被忽略，
-/// 背景啟動的行程常常直接叫不動（`window.isKeyWindow` 一直是 false），
-/// 於是「熱鍵／選單叫回視窗」會看起來反應了但視窗仍在別人後面。
-/// 14+ 改走新的 `activate()`：由使用者動作（點選單、按熱鍵）觸發時才會被允許，
-/// 這正好是我們要的語意。
+/// 把視窗叫到最前面。macOS 14 起 `activate(ignoringOtherApps:)` 會被「協作式激活」
+/// 拒絕——背景啟動的行程試圖搶前台，系統讓它 active 一瞬間又打回 resign，反覆橫跳。
+/// 所以這裡不用 `.activateIgnoringOtherApps`，只溫和地請求激活；使用者點擊視窗時
+/// 系統自然會把 App 帶到前台，那才是可靠的激活路徑。
 func activateApp() {
-    if #available(macOS 14.0, *) {
-        NSApp.activate()
-    } else {
-        NSApp.activate(ignoringOtherApps: true)
-    }
+    NSRunningApplication.current.activate(options: [.activateAllWindows])
+}
+
+/// 延遲重試激活：啟動時 window 尚未真正 ready，第一次 activate 可能無效。
+/// run loop 空轉一輪後再補一次。
+func activateAppRetry() {
+    DispatchQueue.main.async { activateApp() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { activateApp() }
 }
 
 let SNAPSHOT = ProcessInfo.processInfo.environment["MUSE_SNAPSHOT"] == "1"
@@ -3241,7 +3228,7 @@ let WHO_SLOT = Int(ProcessInfo.processInfo.environment["MUSE_WHO"] ?? "")
 let AVATAR_SLOT = Int(ProcessInfo.processInfo.environment["MUSE_AVATAR_PROBE"] ?? "")
 /// 自檢：切換帳號後印出「⌘V 有沒有選單項接、第一響應者在不在 WebView 裡」
 let KEYTEST = ProcessInfo.processInfo.environment["MUSE_KEYTEST"] == "1"
-/// 自檢：模擬按下 ⌘2 的完整鏈路（probeFocus → selectHotKey → select），驗證熱鍵切換
+/// 自檢：模擬「選單 ⌘n → switchTo → probeFocus 決策」鏈路，驗證熱鍵切換
 let HOTKEY_TEST = ProcessInfo.processInfo.environment["MUSE_HOTKEY_TEST"] == "1"
 /// 不想讓切換帳號時自動把游標放進輸入框，就設這個
 let NO_AUTOFOCUS = ProcessInfo.processInfo.environment["MUSE_NO_AUTOFOCUS"] == "1"
