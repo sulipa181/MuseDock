@@ -5,6 +5,18 @@ import ServiceManagement
 
 // MARK: - 帳號資料
 
+/// 弱引用包裝：`WKUserContentController.add(_:name:)` 會強持有 handler，
+/// 直接傳 Controller 會造成 retain cycle（Controller → WebView → controller → …）。
+/// 用這層把強引用轉成弱引用，App 結束才能正常釋放。
+final class WKScriptMessageHandlerWeak: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct Account: Codable {
     static let mainGroup = "主力"
     static let backupGroup = "備用"
@@ -687,10 +699,20 @@ final class AccountCard: NSView {
 /// 2. 「輸入框內放行」——全域熱鍵收不到「DOM 焦點在不在輸入框」這個訊息，
 ///    它只看得到「有人按了 ⇧⌘n」就搶走。本地監視器可以攔下 ⌘n 後先問 WebView
 ///    現在的 DOM 焦點，在輸入框裡就放行（不切帳號、不打斷打字）。
+///
+/// 為什麼要 `isEditing` 這個「同步」旗標，而不是在監視器裡非同步問 WebView：
+/// 本地監視器要吞掉 ⌘n 就必須「同步」回傳 `nil`；但 `callAsyncJavaScript` 的
+/// DOM 焦點查詢是「非同步」的，結果要下一輪事件循環才回來。若在回呼裡才決定
+/// 放行，鍵早在回傳 `nil` 的當下就被吞掉，網頁永遠收不到 → 「輸入框裡按 ⌘n
+/// 沒反應」。所以改成：WebView 用 `focusin`／`focusout` 持續把「焦點是否在可
+/// 編輯區」同步維護成 `isEditing`，監視器同步讀它就夠了。
 final class HotKeys {
     private var monitor: Any?
     /// 按下 ⌘n（n=1–9）時回呼，由 Controller 決定要切帳號還是放行。
     var onPress: ((Int) -> Void)?
+    /// DOM 焦點現在是否停在可編輯區（輸入框／textarea／contenteditable）。
+    /// 由 WebView 的 `focusin`／`focusout` 監聽器持續同步維護，主執行緒讀寫。
+    var isEditing: Bool = false
 
     func register(count: Int) {
         stop()
@@ -707,6 +729,8 @@ final class HotKeys {
             // keyCode 1 號鍵（kVK_ANSI_1 = 18）起算 0…8，對應 ⌘1…⌘9
             let base = UInt16(kVK_ANSI_1)
             guard event.keyCode >= base, event.keyCode < base + 9 else { return event }
+            // 焦點在可編輯區 → 放行，讓 ⌘n 交給網頁自己處理（不打斷打字）
+            if self.isEditing { return event }
             let n = Int(event.keyCode - base) + 1
             onPress(n)
             return nil   // 吞掉這顆鍵：不讓它送進網頁或選單
@@ -720,7 +744,7 @@ final class HotKeys {
 
 // MARK: - 主控
 
-final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate {
+final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate, WKScriptMessageHandler {
     let window: NSWindow
     var accounts: [Account]
     var webViews: [String: WKWebView] = [:]
@@ -937,12 +961,9 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
 
         hotKeys.onPress = { [weak self] n in
-            guard let self else { return }
-            // 焦點在輸入框裡就放行，讓 ⌘n 交給網頁自己處理（不打斷打字）
-            self.probeFocus { focus in
-                if focus.hasPrefix("input:") { return }
-                self.selectHotKey(n)
-            }
+            // 焦點是否在可編輯區，已由 HotKeys.isEditing 在監視器裡同步判斷過了；
+            // 走到這裡代表焦點不在輸入框，直接切帳號即可。
+            self?.selectHotKey(n)
         }
         hotKeys.register(count: accounts.count)
 
@@ -1889,6 +1910,27 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: acc.storeID)!)
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        // 焦點同步橋：讓 ⌘n 熱鍵能「同步」知道 DOM 焦點在不在可編輯區。
+        // focusin／focusout 是同步事件，立刻 postMessage 回原生，避免非同步查詢
+        // 與「吞鍵」之間的競態（見 HotKeys 註解）。
+        cfg.userContentController.add(WKScriptMessageHandlerWeak(self), name: "musedockFocus")
+        let focusBridge = """
+        (function(){
+          function isEditable(el){
+            if (!el) return false;
+            if (el.isContentEditable) return true;
+            var t = el.tagName;
+            return t === 'TEXTAREA' || t === 'INPUT' || t === 'SELECT';
+          }
+          function post(v){
+            try { window.webkit.messageHandlers.musedockFocus.postMessage({ editing: v }); } catch(_){}
+          }
+          document.addEventListener('focusin', function(e){ if (isEditable(e.target)) post(true); }, true);
+          document.addEventListener('focusout', function(e){ if (isEditable(e.target)) post(false); }, true);
+        })();
+        """
+        cfg.userContentController.addUserScript(WKUserScript(source: focusBridge,
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if PROBE_MODE {
             let probe = """
             window.__errs = [];
@@ -1907,6 +1949,18 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         lastActiveAt[acc.storeID] = Date()
         if webViews.count > 1 { emit("WEBVIEW rebuilt name=\(acc.name) total=\(webViews.count)") }
         return w
+    }
+
+    // MARK: 焦點同步（⌘n 熱鍵）
+
+    /// WebView 的 focusin／focusout 監聽器會 postMessage 到這裡，把「焦點是否
+    /// 在可編輯區」同步成 `hotKeys.isEditing`。主執行緒呼叫，讀寫都同步。
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "musedockFocus",
+              let body = message.body as? [String: Any],
+              let editing = body["editing"] as? Bool else { return }
+        hotKeys.isEditing = editing
     }
 
     // MARK: 空狀態
