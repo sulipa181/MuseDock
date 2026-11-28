@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>雙 AI 對話 · 作者 × 編輯</title>
+<script src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-cloud-sdk@dev/lib/index.global.js"></script>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1d212b;
+    --border: #2a2f3a;
+    --text: #e6e8ee;
+    --muted: #8b93a5;
+    --author: #4c7dff;
+    --editor: #ff8a4c;
+    --ok: #34c98e;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "PingFang TC", "Segoe UI", sans-serif;
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    grid-template-rows: 1fr;
+    height: 100vh;
+    overflow: hidden;
+  }
+  /* 左側歷史 */
+  .side {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    padding: 16px; gap: 12px; overflow: hidden;
+  }
+  .side h1 { font-size: 15px; margin: 0; letter-spacing: .5px; }
+  .side h1 span { color: var(--muted); font-weight: 400; font-size: 12px; }
+  #newBtn {
+    background: var(--author); color: #fff; border: none;
+    border-radius: 8px; padding: 10px 12px; font-size: 14px;
+    cursor: pointer; font-weight: 600;
+  }
+  #newBtn:disabled { opacity: .5; cursor: not-allowed; }
+  #hist { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+  #hist li {
+    padding: 10px 12px; border-radius: 8px; cursor: pointer;
+    font-size: 13px; color: var(--text); margin-bottom: 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #hist li:hover { background: var(--panel-2); }
+  #hist li.active { background: var(--panel-2); outline: 1px solid var(--border); }
+  .side .foot { font-size: 11px; color: var(--muted); line-height: 1.6; }
+  /* 主區 */
+  .main { display: flex; flex-direction: column; overflow: hidden; }
+  .setup {
+    padding: 16px 20px; background: var(--panel);
+    border-bottom: 1px solid var(--border); display: flex; gap: 10px; align-items: flex-start;
+  }
+  .setup textarea {
+    flex: 1; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    font-size: 14px; resize: none; height: 72px; font-family: inherit; line-height: 1.5;
+  }
+  .setup textarea:focus { outline: 1px solid var(--author); }
+  .setup .col { display: flex; flex-direction: column; gap: 8px; }
+  #startBtn {
+    background: var(--ok); color: #04221a; border: none; border-radius: 8px;
+    padding: 12px 16px; font-size: 14px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  }
+  #startBtn:disabled { opacity: .5; cursor: not-allowed; }
+  #stopBtn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 14px; font-size: 13px; cursor: pointer; display: none;
+  }
+  /* 對話流 */
+  .stream { flex: 1; overflow-y: auto; padding: 24px 28px; display: flex; flex-direction: column; gap: 18px; }
+  .turn { display: flex; gap: 12px; max-width: 860px; width: 100%; margin: 0 auto; }
+  .turn .avatar {
+    width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; color: #fff;
+  }
+  .turn.author .avatar { background: var(--author); }
+  .turn.editor .avatar { background: var(--editor); }
+  .turn .body { flex: 1; min-width: 0; }
+  .turn .who { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .turn .who b { color: var(--text); font-size: 13px; }
+  .turn.author .who b { color: var(--author); }
+  .turn.editor .who b { color: var(--editor); }
+  .turn .msg {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; font-size: 14px; line-height: 1.7; white-space: pre-wrap; word-break: break-word;
+  }
+  .turn .msg .cursor { display: inline-block; width: 8px; height: 16px; background: var(--text); animation: blink 1s steps(1) infinite; vertical-align: -2px; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .verdict {
+    text-align: center; font-size: 13px; color: var(--ok);
+    padding: 10px; border: 1px dashed var(--ok); border-radius: 10px; max-width: 860px; margin: 0 auto; width: 100%;
+  }
+  .empty { margin: auto; text-align: center; color: var(--muted); font-size: 14px; line-height: 2; }
+  .err { color: #ff6b6b; font-size: 13px; }
+</style>
+</head>
+<body>
+  <aside class="side">
+    <h1>雙 AI 對話 <span>作者 × 編輯</span></h1>
+    <button id="newBtn">＋ 新主題</button>
+    <ul id="hist"></ul>
+    <div class="foot">
+      作者負責寫，編輯負責挑刺，<br>作者再改。直到編輯說「可以收斂」。
+    </div>
+  </aside>
+
+  <div class="main">
+    <div class="setup">
+      <textarea id="topic" placeholder="輸入一個主題、一段草稿，或你想打磨的想法…"></textarea>
+      <div class="col">
+        <button id="startBtn">開始對話</button>
+        <button id="stopBtn">停止</button>
+      </div>
+    </div>
+    <div class="stream" id="stream">
+      <div class="empty">
+        輸入主題，讓「作者」和「編輯」為你打一場。<br>
+        作者先出稿 → 編輯挑刺 → 作者修 → 循環，直到編輯判定可收斂。
+      </div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  const cloud = WorkBuddyCloud.createWorkBuddyCloud({
+    endpoint: "https://dual-ai-dialogue.app.workbuddy.host",
+    oauthRelayBaseUrl: "https://www.workbuddy.cn/v2/as/genie-baas/oauth",
+    publishableKey: "wbpk_0XT29C7TG4ENeiHxDLfRTR_dKPUjS1KIB4QXB7timZSTSXWU5s0Fq2R",
+  });
+
+  const $ = (id) => document.getElementById(id);
+  const stream = $('stream'), topicEl = $('topic'), startBtn = $('startBtn'), stopBtn = $('stopBtn');
+  const newBtn = $('newBtn'), hist = $('hist');
+
+  let modelId = null;
+  let running = false, abortCtrl = null;
+  let currentConvId = null;
+  let currentTitle = '';
+
+  const AUTHOR_SYS = '你是一位專業的作者（作者角色）。你的任務是針對主題寫出高品質的內容草稿。你的口吻專業、清晰、有條理。你只輸出「內容本身」，不要輸出任何旁白、標籤或解釋。';
+  const EDITOR_SYS = '你是一位嚴厲而公正的編輯（編輯角色）。你的任務是審閱作者給出的稿件，指出具體的缺點與可改進處。你的回覆只能是下面兩種格式之一，不要多寫：\n（一）如果稿件仍需修改，輸出：\n需要修改：<列出 1-3 條具體、可執行的修改意見，每條一行>\n（二）如果稿件已經足夠好、可以收斂，輸出：\n可以收斂';
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function addTurn(role, who) {
+    const t = document.createElement('div');
+    t.className = 'turn ' + role;
+    const letter = role === 'author' ? '作' : '編';
+    t.innerHTML = '<div class="avatar">' + letter + '</div><div class="body"><div class="who"><b>' + who + '</b></div><div class="msg"></div></div>';
+    stream.appendChild(t);
+    return t.querySelector('.msg');
+  }
+
+  async function callLLM(system, prompt, onDelta) {
+    let full = '';
+    for await (const chunk of cloud.llm.chat.completions.create({
+      model: modelId,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: prompt },
+      ],
+      stream: true,
+      temperature: 0.7,
+      signal: abortCtrl.signal,
+    })) {
+      const d = chunk.choices[0]?.delta?.content;
+      if (d) { full += d; if (onDelta) onDelta(d); }
+    }
+    return full;
+  }
+
+  function showError(msg) {
+    const div = document.createElement('div');
+    div.className = 'err';
+    div.textContent = msg;
+    stream.appendChild(div);
+  }
+
+  function setRunning(v) {
+    running = v;
+    startBtn.disabled = v;
+    newBtn.disabled = v;
+    stopBtn.style.display = v ? 'inline-block' : 'none';
+  }
+
+  function stop() { if (abortCtrl) abortCtrl.abort(); }
+
+  async function runDialogue(topic) {
+    if (!modelId) { showError('模型尚未載入，請稍後重試。'); return; }
+    if (!topic.trim()) { showError('請先輸入主題。'); return; }
+    abortCtrl = new AbortController();
+    setRunning(true);
+    stream.innerHTML = '';
+    currentTitle = topic.trim().slice(0, 30);
+
+    // 新建會話記錄
+    try {
+      const { data, error } = await cloud.database.from('conversations')
+        .insert({ title: currentTitle, messages: [] }).select();
+      if (!error && data?.[0]) currentConvId = data[0].id;
+    } catch (e) { /* 存檔失敗不阻擋對話 */ }
+
+    const messages = [];
+    let draft = topic.trim();
+    let rounds = 0;
+    const MAX_ROUNDS = 6;
+
+    try {
+      while (rounds < MAX_ROUNDS) {
+        rounds++;
+        // 作者回合
+        const authorBox = addTurn('author', '作者');
+        authorBox.innerHTML = '<span class="cursor"></span>';
+        let text = '';
+        const authorPrompt = rounds === 1
+          ? '請針對以下主題寫出初稿：\n\n' + topic.trim()
+          : '編輯給了你以下修改意見，請據此修訂稿件（只輸出修訂後的完整稿件，不要解釋）：\n\n' +
+            '【上一版稿件】\n' + draft + '\n\n【編輯意見】\n' + lastEdit;
+        text = await callLLM(AUTHOR_SYS, authorPrompt, (d) => { authorBox.innerHTML = escapeHtml(text + d) + '<span class="cursor"></span>'; });
+        authorBox.innerHTML = escapeHtml(text);
+        draft = text;
+        messages.push({ role: 'author', content: text });
+
+        // 編輯回合
+        const editorBox = addTurn('editor', '編輯');
+        editorBox.innerHTML = '<span class="cursor"></span>';
+        let edit = '';
+        edit = await callLLM(EDITOR_SYS, '請審閱以下稿件：\n\n' + text, (d) => { editorBox.innerHTML = escapeHtml(edit + d) + '<span class="cursor"></span>'; });
+        editorBox.innerHTML = escapeHtml(edit);
+        messages.push({ role: 'editor', content: edit });
+        lastEdit = edit;
+
+        // 存檔
+        if (currentConvId) {
+          await cloud.database.from('conversations').update({ messages }).eq('id', currentConvId);
+        }
+
+        if (edit.includes('可以收斂')) {
+          const v = document.createElement('div');
+          v.className = 'verdict';
+          v.textContent = '✓ 編輯判定可收斂 · 共 ' + rounds + ' 輪';
+          stream.appendChild(v);
+          break;
+        }
+      }
+      if (rounds >= MAX_ROUNDS) {
+        const v = document.createElement('div');
+        v.className = 'verdict';
+        v.textContent = '已達 ' + MAX_ROUNDS + ' 輪上限（可手動停止後重開新主題）';
+        stream.appendChild(v);
+      }
+      loadHistory();
+    } catch (e) {
+      if (e && e.name === 'AbortError') { /* 用戶停止 */ }
+      else showError('發生錯誤：' + (e?.error?.message || e?.message || e));
+    } finally {
+      setRunning(false);
+      abortCtrl = null;
+      topicEl.value = '';
+    }
+  }
+
+  async function loadHistory() {
+    hist.innerHTML = '';
+    try {
+      const { data, error } = await cloud.database.from('conversations')
+        .select('id, title, created_at').order('created_at', { ascending: false }).limit(50);
+      if (error) return;
+      (data || []).forEach((c) => {
+        const li = document.createElement('li');
+        li.textContent = c.title || '(無標題)';
+        li.onclick = () => openConv(c.id);
+        hist.appendChild(li);
+      });
+    } catch (e) { /* 未登入或無資料時靜默 */ }
+  }
+
+  async function openConv(id) {
+    const { data } = await cloud.database.from('conversations').select('messages, title').eq('id', id).maybeSingle();
+    if (!data) return;
+    stream.innerHTML = '';
+    const title = document.createElement('div');
+    title.className = 'empty';
+    title.textContent = '主題：' + (data.title || '(無標題)');
+    stream.appendChild(title);
+    (data.messages || []).forEach((m) => {
+      const box = addTurn(m.role, m.role === 'author' ? '作者' : '編輯');
+      box.textContent = m.content;
+    });
+  }
+
+  startBtn.onclick = () => runDialogue(topicEl.value);
+  stopBtn.onclick = stop;
+  newBtn.onclick = () => { stream.innerHTML = '<div class="empty">輸入主題，讓「作者」和「編輯」為你打一場。</div>'; topicEl.value = ''; topicEl.focus(); };
+
+  // 初始化：載入模型清單 + 歷史
+  (async function init() {
+    try {
+      const models = await cloud.llm.models.list();
+      const m = models.find((x) => x.disabled !== true);
+      if (m) modelId = m.id;
+    } catch (e) { /* 模型載入失敗時 runDialogue 會提示 */ }
+    loadHistory();
+  })();
+})();
+</script>
+</body>
+</html>
