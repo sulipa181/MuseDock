@@ -6,7 +6,7 @@
 
 ![MuseDock](docs/screenshot-demo.png)
 
-- 目前版本：`CFBundleShortVersionString 0.21`（2026-11-28）
+- 目前版本：`CFBundleShortVersionString 0.21.2`（2026-11-28）
 - 需求：macOS 14 以上（arm64）、Command Line Tools
 - 簽章：ad-hoc，**未公證**——換機器第一次開啟請右鍵 →「打開」
 - 資料位置：`~/Library/Application Support/MuseDock/`（詳見 §6）
@@ -38,13 +38,14 @@
 
 ---
 
-## 2. 最近更新（v0.21）
+## 2. 最近更新（v0.21.2）
 
-**切帳號改成 `⌘1–9`，像 Chrome 切分頁一樣——不用再按 Shift，而且焦點在輸入框裡打字時不會被打斷。**
+**修復「前台按 `⌘1`/`⌘2` 完全不能切換帳號」：移除方向反了的「輸入框放行」判斷，回到 Chrome 式——前台按 `⌘1–9` 無視輸入框焦點照樣切。**
 
 | 文件 | 給誰 | 內容 |
 |---|---|---|
-| [docs/UPDATE-v0.21.md](docs/UPDATE-v0.21.md) | **使用者** | 熱鍵怎麼用、跟以前的差別、輸入框放行是什麼 |
+| [docs/CHANGELOG-v0.21.2.md](docs/CHANGELOG-v0.21.2.md) | **開發** | 根因（輸入框永遠聚焦 → 放行判斷 100% 命中）、移除放行、自測與真實驗證 |
+| [docs/UPDATE-v0.21.md](docs/UPDATE-v0.21.md) | **使用者** | 熱鍵怎麼用、跟以前的差別（⚠️ 其中「輸入框放行」段落已由 v0.21.2 廢除） |
 | [docs/CHANGELOG-v0.20.md](docs/CHANGELOG-v0.20.md) | **開發** | v0.20 修的 UX bug（預檢時機）、驗證、影響範圍 |
 | [docs/CHANGELOG-v0.19.md](docs/CHANGELOG-v0.19.md) | **開發** | 預檢為什麼放在解密前、純函式文案、基線修復（`activate` 與 key window）、被否掉的方案、回歸清單 |
 
@@ -162,7 +163,8 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 下一步做什麼、怎麼驗收、自動推進的規則
 - [docs/DEVELOPER.md](docs/DEVELOPER.md) — 接手前先看：資料模型、七個核心流程、23 條踩坑紀錄、§8 診斷與自測入口
-- [docs/CHANGELOG-v0.21.md](docs/CHANGELOG-v0.21.md) — v0.21：熱鍵改 ⌘1–9（Chrome 式切分頁 + 輸入框放行）
+- [docs/CHANGELOG-v0.21.2.md](docs/CHANGELOG-v0.21.2.md) — v0.21.2：修復前台熱鍵失效（移除「輸入框放行」，改 Carbon 全域熱鍵 + 前台判斷）
+- [docs/CHANGELOG-v0.21.md](docs/CHANGELOG-v0.21.md) — v0.21：熱鍵改 ⌘1–9（Chrome 式切分頁 + 輸入框放行，後由 v0.21.2 修正）
 - [docs/CHANGELOG-v0.19-v0.20.md](docs/CHANGELOG-v0.19-v0.20.md) — v0.18→v0.20 合併總覽：基線修復 + 匯入預檢 + bug 修復（9 處改動一次看全）
 - [docs/CHANGELOG-v0.20.md](docs/CHANGELOG-v0.20.md) — v0.20：修正預檢時機（「建立新帳號」不再被誤問）
 - [docs/CHANGELOG-v0.19.md](docs/CHANGELOG-v0.19.md) — v0.19：匯入前預檢 + 基線修復（含被否掉的方案、回歸清單）
@@ -173,6 +175,7 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 
 | 版本 | 主題 |
 |---|---|
+| [v0.21.2](docs/CHANGELOG-v0.21.2.md) | 修復前台熱鍵失效（移除輸入框放行，Carbon 全域熱鍵 + 前台判斷） |
 | [v0.21](docs/CHANGELOG-v0.21.md) | 熱鍵改 `⌘1–9`（Chrome 式切分頁，輸入框內放行） |
 | [v0.20](docs/CHANGELOG-v0.20.md) | 修正預檢時機（建立新帳號不再被誤問） |
 | [v0.19](docs/CHANGELOG-v0.19.md) | 匯入前預檢重複帳號（`already=`、`MUSE_IMPORT_PRECHECK`）、基線修復 |
