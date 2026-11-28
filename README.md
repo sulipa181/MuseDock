@@ -162,6 +162,7 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 下一步做什麼、怎麼驗收、自動推進的規則
 - [docs/DEVELOPER.md](docs/DEVELOPER.md) — 接手前先看：資料模型、七個核心流程、22 條踩坑紀錄、§8 診斷與自測入口
+- [docs/CHANGELOG-v0.19-v0.20.md](docs/CHANGELOG-v0.19-v0.20.md) — v0.18→v0.20 合併總覽：基線修復 + 匯入預檢 + bug 修復（9 處改動一次看全）
 - [docs/CHANGELOG-v0.20.md](docs/CHANGELOG-v0.20.md) — v0.20：修正預檢時機（「建立新帳號」不再被誤問）
 - [docs/CHANGELOG-v0.19.md](docs/CHANGELOG-v0.19.md) — v0.19：匯入前預檢 + 基線修復（含被否掉的方案、回歸清單）
 - [docs/CHANGELOG-v0.18.md](docs/CHANGELOG-v0.18.md) — v0.18：儲存加固與日誌
