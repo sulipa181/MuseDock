@@ -1,13 +1,13 @@
-# MuseDock 開發說明（v0.20）
+# MuseDock 開發說明（v0.21）
 
 一個 macOS 原生的小工具，把多個 Muse（muse.ai）帳號集中在同一個視窗裡切換，
 每個帳號各自擁有**完全隔離的 Cookie / 網站資料**，互不干擾。
 
 - 形態：單一 `NSApplication`，純程式碼建 UI（無 Xcode 專案、無 storyboard、無第三方套件）
-- 語言／工具鏈：Swift 6（`swiftc` 直編）、AppKit、WebKit、Carbon（全域熱鍵）、SQLite3（讀 Chrome cookie）
+- 語言／工具鏈：Swift 6（`swiftc` 直編）、AppKit、WebKit、SQLite3（讀 Chrome cookie）
 - 產物：`MuseDock.app`（ad-hoc 簽章，本機執行）
 - 平台：macOS 14+ / arm64
-- 目前版本：`CFBundleShortVersionString 0.20`
+- 目前版本：`CFBundleShortVersionString 0.21`
 
 **目錄**：[1 專案結構](#1-專案結構)｜[2 架構總覽](#2-架構總覽)｜[3 資料模型](#3-資料模型)｜[4 核心流程](#4-核心流程)｜[5 UI 規格](#5-ui-規格)｜[6 選單列常駐](#6-選單列常駐)｜[7 踩過的坑](#7-踩過的坑改動前務必看)｜[8 診斷入口](#8-診斷與自測入口)｜[9 已知限制](#9-已知限制--技術債)｜[10 下一步](#10-建議下一步)｜[11 版本沿革](#11-版本沿革)｜[12 檢查清單](#12-接手檢查清單)
 
@@ -122,7 +122,7 @@ swiftc -O -target arm64-apple-macos14.0 \
 | 側邊欄固定 280pt，用 Auto Layout 硬約束 | `NSSplitView.setPosition` 在視窗尚未顯示時無效，曾導致側邊欄只有 100pt |
 | 藍色按鈕 `AccentButton` 自繪 | `NSButton.bezelColor` 在部分外觀下渲染成灰色 |
 | 「已登入」以 `/api/me` 狀態碼 + 是否有輸入框判斷 | 頁面出現 "Sign in" 字樣在登入後也存在，會誤判 |
-| 全域熱鍵走 Carbon `RegisterEventHotKey` | 不需要「輔助使用」權限，也不必裝事件監聽 |
+| 熱鍵走 `NSEvent.addLocalMonitorForEvents`（v0.21 起） | 僅 MuseDock 前台生效（像 Chrome 切分頁），且能在攔下 `⌘n` 後先問 WebView 的 DOM 焦點，在輸入框裡就放行不切 |
 
 ---
 
@@ -136,7 +136,7 @@ swiftc -O -target arm64-apple-macos14.0 \
 | `email` | String | **Chrome 的 Google 帳號**（不是 Muse 帳號，Muse 前端不暴露），無值時為 `"未登入"` |
 | `storeID` | String(UUID) | 隔離儲存的識別碼，`WKWebsiteDataStore(forIdentifier:)` 的 key，**一旦建立不可變** |
 | `group` | String | `"主力"` / `"備用"`，只影響排序 |
-| `slot` | Int | 固定編號（1 起），決定徽章 `⇧3` 與熱鍵 `⇧⌘3`；**刪除後不重用** |
+| `slot` | Int | 固定編號（1 起），決定徽章 `⌘3` 與熱鍵 `⌘3`；**刪除後不重用** |
 | `loggedIn` | Bool | 由載入探測回寫，非使用者手動設定 |
 | `profileDir` | String | 來源 Chrome Profile 目錄（如 `Profile 11`），空字串＝非 Chrome 匯入 |
 | `fingerprint` | String | 樣本雜湊 `v1|<筆數>|<hash>`，僅用於變更偵測與診斷 |
@@ -208,7 +208,7 @@ init()
 `select(i)`（`main.swift:962`）是唯一入口，三種觸發都收斂到這裡：
 
 1. 點卡片 → `AccountCard.onClick`
-2. 全域熱鍵 → `selectHotKey(n)` → 以 `slot == n` 反查 index
+2. 熱鍵 `⌘n` → 本地監視器攔下 → `probeFocus` 確認焦點不在輸入框 → `selectHotKey(n)` → 以 `slot == n` 反查 index
 3. 選單列／主選單 → `statusPick` / `switchTo`
 
 流程：更新 `current` → 重設卡片選取態 → 移除 `contentHost` 子視圖 → 放入該帳號的
@@ -218,7 +218,7 @@ init()
 > `makeFirstResponder` 不能省：`removeFromSuperview` 會讓第一響應者退回視窗自己，
 > 少了這行 `⌘V`／打字／選字全部失效（見 §4.11）。
 
-> 熱鍵與 `slot` 綁定，不是陣列索引，所以刪帳號、換分組都不會改變 ⇧⌘n 的意義。
+> 熱鍵與 `slot` 綁定，不是陣列索引，所以刪帳號、換分組都不會改變 ⌘n 的意義。
 
 ### 4.3 從 Chrome 匯入（主要登入路徑）
 
@@ -842,6 +842,12 @@ func forwardPaste() { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, fro
     「這個 Profile 已經匯入過」——自己打自己。所以 v0.19 的預檢排在**目標解析之前**，
     任何 `append` / `save` 都還沒發生。**加這類「寫入前攔截」時，先畫出所有會寫入的分支，
     確認攔截點真的在全部寫入之前。**
+23. **選單項的 `keyEquivalent` 會搶在 `NSEvent` 本地監視器之前處理按鍵**：v0.21 把熱鍵從
+    Carbon 全域熱鍵改成 `NSEvent.addLocalMonitorForEvents`，但若「帳號」選單項仍掛
+    `keyEquivalent: "\(slot)"`（`⌘n`），NSMenu 會先走 `performKeyEquivalent` 把 `⌘n` 處理掉，
+    本地監視器根本收不到——而且「焦點在輸入框要放行」的判斷也失效。所以選單項的
+    `keyEquivalent` 清空、標題手動補 `⌘n` 當純提示，熱鍵統一交給監視器接管。
+    **同一個快捷鍵只能有一個主導者：要麼選單、要麼監視器，不能兩個都掛。**
 
 ---
 
@@ -888,6 +894,7 @@ func forwardPaste() { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, fro
 | `MUSE_AUTOSTART=status\|on\|off` | 查詢／設定開機自動啟動（`SMAppService`），印出 status 後退出 |
 | `MUSE_START_SLOT=<slot>` | 啟動時直接選定該帳號 |
 | `MUSE_KEYTEST=1` | 自檢：切換帳號（3 秒後自動切另一個）時印 `KEYTEST`（⌘V 選單項在不在、第一響應者在不在 WebView），並在 9 秒時做一次真的貼上（`PASTETEST … result=PASS`）。v0.19 起跑完自己結束（PASS → `exit 0`、FAIL → `exit 1`），可以直接接在管線後面。見 §4.11 |
+| `MUSE_HOTKEY_TEST=1` | 自檢：走一遍「按 ⌘n」的熱鍵鏈路（`probeFocus` → `selectHotKey`），兩段驗證——① 焦點在 body 時切到目標 slot（`HOTKEY_TEST#1 … PASS`）② 注入 contenteditable 聚焦後放行不切（`HOTKEY_TEST#2 … PASS`）。跑完自己結束 |
 | `MUSE_NO_AUTOFOCUS=1` | 切換帳號時不要把游標放進輸入框（`⌘V` 的落點確認仍然有效）。見 §4.12 |
 | `MUSE_AUTOLOGIN=1` | 探測時自動點「一鍵登入」卡片 |
 | `MUSE_SHOW=1` | 讓視窗真正顯示（headless 探測必加） |
@@ -923,7 +930,7 @@ MUSE_SHOW=1 MUSE_CHROME_APPLY="Profile 15" MUSE_PROBE_WAIT=16 \
 
 ## 10. 建議下一步
 
-1. **熱鍵可自訂**：目前固定 `⇧⌘1–9`，可能與其他 App 衝突
+1. **熱鍵可自訂**：目前固定 `⌘1–9`，可能與其他 App 衝突
 2. **匯入前預檢重複**：匯入後若指紋命中，直接在對話框問「要保留哪一個」
 3. **記憶體壓力自適應**：目前門檻固定 10 分鐘，可改成依 `os_proc_available_memory()` 動態收緊
 4. **頭像補抓**：目前只在使用者切過去時抓；可改成背景依序把已登入帳號的頭像補齊
@@ -948,6 +955,7 @@ MUSE_SHOW=1 MUSE_CHROME_APPLY="Profile 15" MUSE_PROBE_WAIT=16 \
 | 0.18 | 儲存加固：`accounts.json` 解不出結構時備份為 `accounts.broken-*.json` 並轉唯讀（`Store.frozen`，`save` 拒寫、GUI 彈一次、狀態列提示），不再回退種子覆蓋；`print` 全面改為 `emit`，日誌落盤 `~/Library/Logs/MuseDock.log`（4MB 輪替兩份）；新增 `tools/update.sh` 與 `tools/release.sh`；`MUSE_STORE_BROKEN_TEST` 自測 |
 | 0.17 | 修「`⌘V` 送到了卻貼不上」：切換帳號與頁面載入後自動把 DOM 游標放回 composer（`scheduleComposerFocus`），並把「貼上」改成 `pasteIntoPage`——按下時先確認焦點再轉發原生 `paste:`，焦點掉了也貼得上；`MUSE_IDLE_TEST` 擴成六段（含失焦到 body 後的貼上驗證）；新增 `MUSE_NO_AUTOFOCUS` |
 | 0.19 | 匯入前預檢重複帳號：`ownerOf(profileDir:)` + `confirmReimport()`（文案由純函式 `reimportPrompt` 產生），在寫入前就攔住「同一個 Chrome Profile 匯入兩次」；`MUSE_CHROME_LIST` 多一欄 `already=<slot>`（走新增的只讀 `Store.peek()`）；新增 `MUSE_IMPORT_PRECHECK`。順手修基線：`activateApp()` 改用 macOS 14+ 的 `NSApp.activate()`、`PASTETEST` 改指定第一響應者不再依賴 key window、`MUSE_KEYTEST` 跑完自己結束 |
+| 0.21 | 熱鍵改成像 Chrome 切分頁：`⇧⌘1–9` 全域熱鍵（Carbon `RegisterEventHotKey`）→ `⌘1–9` 本地監視器（`NSEvent.addLocalMonitorForEvents`）。僅 MuseDock 前台生效；攔下 `⌘n` 後先 `probeFocus` 查 DOM 焦點，焦點在輸入框裡就放行不切（不打斷打字），否則 `selectHotKey(n)` 切帳號。選單項 `keyEquivalent` 清空、標題手動補 `⌘n`，避免 NSMenu 搶在監視器前處理造成雙重觸發；新增 `MUSE_HOTKEY_TEST` 兩段自檢（切換 + 放行） |
 
 ---
 

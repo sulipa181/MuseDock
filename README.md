@@ -6,7 +6,7 @@
 
 ![MuseDock](docs/screenshot-demo.png)
 
-- 目前版本：`CFBundleShortVersionString 0.20`（2026-11-28）
+- 目前版本：`CFBundleShortVersionString 0.21`（2026-11-28）
 - 需求：macOS 14 以上（arm64）、Command Line Tools
 - 簽章：ad-hoc，**未公證**——換機器第一次開啟請右鍵 →「打開」
 - 資料位置：`~/Library/Application Support/MuseDock/`（詳見 §6）
@@ -24,7 +24,7 @@
 | 功能 | 說明 |
 |---|---|
 | 多身分隔離 | 每個帳號一個 `WKWebsiteDataStore(forIdentifier:)`，登入態真正分開 |
-| 快速切換 | 側邊欄卡片、全域熱鍵 `⇧⌘1–9`、選單列三種入口 |
+| 快速切換 | 側邊欄卡片、熱鍵 `⌘1–9`（僅 MuseDock 前台生效，焦點在輸入框時放行）、選單列三種入口 |
 | Chrome Profile 匯入 | 直接解密本機 Chrome 的 muse cookie 寫入指定帳號，不用手動匯出 |
 | 來源標註 | 卡片副標題顯示 `Profile 11 · 你的 Google 帳號`，看得出資料從哪來 |
 | 帳號頭像 | 抽該帳號 AI 夥伴的形象當卡片圖示（Muse 不提供使用者頭像），存成 128×128 快取 |
@@ -38,13 +38,13 @@
 
 ---
 
-## 2. 最近更新（v0.20）
+## 2. 最近更新（v0.21）
 
-**同一個 Chrome Profile 不會再被匯入成兩張卡片——第二次匯入前會先問你。**（v0.20 修掉一個「建立新帳號」後又被誤問的 UX 瑕疵。）
+**切帳號改成 `⌘1–9`，像 Chrome 切分頁一樣——不用再按 Shift，而且焦點在輸入框裡打字時不會被打斷。**
 
 | 文件 | 給誰 | 內容 |
 |---|---|---|
-| [docs/UPDATE-v0.19.md](docs/UPDATE-v0.19.md) | **使用者** | 匯入前的提示長什麼樣、`already=` 怎麼看、升級 |
+| [docs/UPDATE-v0.21.md](docs/UPDATE-v0.21.md) | **使用者** | 熱鍵怎麼用、跟以前的差別、輸入框放行是什麼 |
 | [docs/CHANGELOG-v0.20.md](docs/CHANGELOG-v0.20.md) | **開發** | v0.20 修的 UX bug（預檢時機）、驗證、影響範圍 |
 | [docs/CHANGELOG-v0.19.md](docs/CHANGELOG-v0.19.md) | **開發** | 預檢為什麼放在解密前、純函式文案、基線修復（`activate` 與 key window）、被否掉的方案、回歸清單 |
 
@@ -97,7 +97,7 @@ cd MuseDock
 ## 5. 使用
 
 1. 開啟 App，側邊欄「⋯」→ **從 Chrome 匯入**，選一個已登入 Muse 的 Chrome Profile
-2. `⇧⌘1`～`⇧⌘9` 切換帳號；編號一旦分配就不再重用
+2. `⌘1`～`⌘9` 切換帳號（像 Chrome 切分頁，僅 MuseDock 前台時生效）；編號一旦分配就不再重用
 3. 關掉視窗不會退出，從選單列圖示或熱鍵叫回；`⌘Q` 才是結束
 
 App 主選單有四張（與狀態列圖示的下拉選單是兩回事）：
@@ -106,7 +106,7 @@ App 主選單有四張（與狀態列圖示的下拉選單是兩回事）：
 |---|---|
 | **MuseDock** | 開機自動啟動、結束（`⌘Q`） |
 | **編輯** | 復原／重做／剪下／複製／貼上／全選（`⌘Z`／`⇧⌘Z`／`⌘X`／`⌘C`／`⌘V`／`⌘A`） |
-| **帳號** | 列出所有帳號，`⇧⌘n` 直接切換 |
+| **帳號** | 列出所有帳號，`⌘n` 直接切換 |
 | **檢視** | 重新載入（`⌘R`）、在瀏覽器打開（`⌘O`） |
 
 ---
@@ -161,7 +161,8 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 **開發向**
 
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 下一步做什麼、怎麼驗收、自動推進的規則
-- [docs/DEVELOPER.md](docs/DEVELOPER.md) — 接手前先看：資料模型、七個核心流程、22 條踩坑紀錄、§8 診斷與自測入口
+- [docs/DEVELOPER.md](docs/DEVELOPER.md) — 接手前先看：資料模型、七個核心流程、23 條踩坑紀錄、§8 診斷與自測入口
+- [docs/CHANGELOG-v0.21.md](docs/CHANGELOG-v0.21.md) — v0.21：熱鍵改 ⌘1–9（Chrome 式切分頁 + 輸入框放行）
 - [docs/CHANGELOG-v0.19-v0.20.md](docs/CHANGELOG-v0.19-v0.20.md) — v0.18→v0.20 合併總覽：基線修復 + 匯入預檢 + bug 修復（9 處改動一次看全）
 - [docs/CHANGELOG-v0.20.md](docs/CHANGELOG-v0.20.md) — v0.20：修正預檢時機（「建立新帳號」不再被誤問）
 - [docs/CHANGELOG-v0.19.md](docs/CHANGELOG-v0.19.md) — v0.19：匯入前預檢 + 基線修復（含被否掉的方案、回歸清單）
@@ -172,6 +173,7 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 
 | 版本 | 主題 |
 |---|---|
+| [v0.21](docs/CHANGELOG-v0.21.md) | 熱鍵改 `⌘1–9`（Chrome 式切分頁，輸入框內放行） |
 | [v0.20](docs/CHANGELOG-v0.20.md) | 修正預檢時機（建立新帳號不再被誤問） |
 | [v0.19](docs/CHANGELOG-v0.19.md) | 匯入前預檢重複帳號（`already=`、`MUSE_IMPORT_PRECHECK`）、基線修復 |
 | [v0.17](docs/CHANGELOG-v0.17.md) | 切換帳號後直接 `⌘V` 就能貼（DOM 焦點 / 貼上路徑） |
@@ -190,7 +192,7 @@ docs/screenshot-demo.png 示範截圖（假資料，非真實帳號）
 | email 不是 Muse 的 | Muse 前端不暴露登入帳號的 email，卡片上的 email 是**匯入來源的 Chrome Google 帳號** |
 | 頭像是 AI 夥伴 | Muse 沒有使用者頭像，卡片顯示的是該帳號 AI 夥伴的形象；形象相同的帳號只能靠名稱與編號區分 |
 | 冷啟動樣本不足 | 重複偵測與頭像只能針對「被開啟過」的帳號，剛啟動時未必有樣本 |
-| 熱鍵不可自訂 | 固定 `⇧⌘1–9`，與其他 App 衝突時只能改用「帳號」選單或側邊欄卡片 |
+| 熱鍵不可自訂 | 固定 `⌘1–9`，與其他 App 衝突時只能改用「帳號」選單或側邊欄卡片 |
 | 匯入不預檢 | 同一個帳號匯入兩次不會在匯入前擋下，要等開啟後才標 ⚠︎ |
 | 記憶體不自適應 | 只有「閒置 10 分鐘」的固定門檻，不會依記憶體壓力提前釋放 |
 | 平台硬編碼 | `arm64 / macOS 14` 寫在 `build.sh`，換 Intel 需改 `-target` |
