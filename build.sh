@@ -30,8 +30,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>MuseDock</string>
   <key>CFBundleIdentifier</key><string>local.sulipa.musedock</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>0.22.0</string>
-  <key>CFBundleShortVersionString</key><string>0.22.0</string>
+  <key>CFBundleVersion</key><string>0.22.1</string>
+  <key>CFBundleShortVersionString</key><string>0.22.1</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>MuseDock</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>

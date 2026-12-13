@@ -9,6 +9,21 @@ func isMuseHost(_ host: String?) -> Bool {
     return host == "muse.ai" || host.hasSuffix(".muse.ai")
 }
 
+func loginIndicatorColor(_ state: String) -> NSColor {
+    switch state {
+    case "signedIn": return .systemGreen
+    case "signedOut": return .systemRed
+    default: return .systemOrange
+    }
+}
+func loginIndicatorText(_ state: String, lastKnown: Bool) -> String {
+    switch state {
+    case "signedIn": return "頁面顯示已登入"
+    case "signedOut": return "請登入"
+    default: return lastKnown ? "待確認（上次已登入）" : "登入待確認"
+    }
+}
+
 // MARK: - 帳號資料
 
 struct Account: Codable {
@@ -59,19 +74,22 @@ struct Account: Codable {
         fpItems = try c.decodeIfPresent([String].self, forKey: .fpItems) ?? []
     }
 
-    /// 樣本是否足夠比對（樣本太少時不比，避免兩個空白帳號被誤判為同一個）
-    var hasUsableFp: Bool { fpItems.count >= 2 }
+    /// v1 sampled generic sidebar text; ignore it entirely.
+    /// v2 contains only hashed, recognized conversation link identifiers.
+    var hasUsableFp: Bool {
+        fingerprint.hasPrefix("v2|") &&
+        Set(fpItems).count >= 5 &&
+        fpItems.allSatisfy { $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }
+    }
 
-    /// 兩份樣本是否指向同一個 Muse 帳號。
-    /// 樣本多時看「覆蓋率」，樣本少（2 筆）時要求完全一致，避免誤判。
+    /// Similarity is evidence only, never a verified account identity.
     func sameAccount(as other: Account) -> Bool {
-        guard hasUsableFp, other.hasUsableFp else { return false }
+        guard loggedIn, other.loggedIn, hasUsableFp, other.hasUsableFp else { return false }
         let mine = Set(fpItems), theirs = Set(other.fpItems)
         let common = mine.intersection(theirs).count
-        let smaller = min(mine.count, theirs.count)
-        if smaller >= 3 { return common >= 3 && Double(common) / Double(smaller) >= 0.6 }
-        return common == smaller
+        return common >= 5 && Double(common) / Double(max(mine.count, theirs.count)) >= 0.8
     }
+
 }
 
 enum Store {
@@ -136,6 +154,12 @@ enum Store {
             for i in list.indices where list[i].slot <= 0 {
                 list[i].slot = next
                 next += 1
+                changed = true
+            }
+            for i in list.indices where !list[i].fingerprint.hasPrefix("v2|") &&
+                (!list[i].fingerprint.isEmpty || !list[i].fpItems.isEmpty) {
+                list[i].fingerprint = ""
+                list[i].fpItems = []
                 changed = true
             }
             if changed { save(list) }
@@ -574,7 +598,7 @@ final class AccountCard: NSView {
     private var hover = false { didSet { updateAppearance() } }
     private var tracking: NSTrackingArea?
 
-    init(account: Account, index: Int, shortcutModifier: String, duplicateOf: (slot: Int, name: String)? = nil) {
+    init(account: Account, index: Int, shortcutModifier: String, duplicateOf: (slot: Int, name: String)? = nil, loginState: String = "unknown") {
         super.init(frame: .zero)
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
@@ -592,7 +616,7 @@ final class AccountCard: NSView {
 
         let dot = NSView()
         dot.wantsLayer = true
-        dot.layer?.backgroundColor = (account.loggedIn ? NSColor.systemGreen : NSColor.tertiaryLabelColor)
+        dot.layer?.backgroundColor = loginIndicatorColor(loginState)
             .withAlphaComponent(0.9).cgColor
         dot.layer?.cornerRadius = 2.5
         dot.translatesAutoresizingMaskIntoConstraints = false
@@ -602,16 +626,8 @@ final class AccountCard: NSView {
         // 副標題：標明來源（Chrome Profile）＋該 Profile 的 Google 帳號
         let hasEmail = account.email.contains("@")
         let hasProfile = !account.profileDir.isEmpty
-        let subText: String
-        if hasProfile && hasEmail {
-            subText = "\(account.profileDir) · \(account.email)"
-        } else if hasProfile {
-            subText = "\(account.profileDir) · \(account.loggedIn ? "已登入" : "未登入")"
-        } else if hasEmail {
-            subText = account.email
-        } else {
-            subText = account.loggedIn ? "上次顯示已登入" : "登入待確認"
-        }
+        let statusText = loginIndicatorText(loginState, lastKnown: account.loggedIn)
+        let subText = hasProfile ? "\(account.profileDir) · \(statusText)" : statusText
         let sub = NSTextField(labelWithString: subText)
         sub.font = .systemFont(ofSize: 11)
         sub.textColor = .secondaryLabelColor
@@ -626,8 +642,8 @@ final class AccountCard: NSView {
             w.font = .systemFont(ofSize: 11, weight: .semibold)
             w.textColor = NSColor.systemOrange
             w.setContentHuggingPriority(.required, for: .horizontal)
-            w.toolTip = "與 \(dup.slot) 號（\(dup.name)）是同一個 Muse 帳號"
-            self.toolTip = "\(account.name)：與 \(dup.slot) 號（\(dup.name)）登入同一個 Muse 帳號"
+            w.toolTip = "與 \(dup.slot) 號的對話連結高度相似，疑似重複；請自行確認帳號身分"
+            self.toolTip = "\(account.name)：疑似與 \(dup.slot) 號（\(dup.name)）重複，非身分驗證"
             warn = w
             views.append(w)
         } else if hasProfile {
@@ -793,6 +809,8 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     var releaseChecks: [String: UUID] = [:]
     var recoveryAt: [String: Date] = [:]
     var loginStates: [String: String] = [:]
+    var loginRefreshTimer: Timer?
+    var fpTokens: [String: UUID] = [:]
     var loginTokens: [String: UUID] = [:]
     /// 各 storeID 最後一次被選取的時間
     var lastActiveAt: [String: Date] = [:]
@@ -1007,7 +1025,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
         if RESOURCE_SELFTEST { window.orderBack(nil) }
         else { window.makeKeyAndOrderFront(nil); activateAppRetry() }
-        if !RESOURCE_SELFTEST { startIdleTimer() }
+        if !RESOURCE_SELFTEST { startIdleTimer(); startLoginRefreshTimer() }
         if accounts.isEmpty {
             showEmptyState()
         } else {
@@ -1042,78 +1060,74 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
     // MARK: 帳號指紋（偵測重複登入）
 
-    /// 取左側欄的對話標題做成指紋；至少 3 筆才可信
+    // Do not use titles, avatars or general navigation labels as identity evidence.
+    // Unrecognized route formats intentionally yield no evidence.
     private let fingerprintJS = """
-    return await (async () => {
-      const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
-      const IGNORE = /^(主要聊天室|頻道|副聊天室|聊天室|對話|Chats?|Channels?|傳送訊息|Send a message|Send message|新增|新對話|新聊天|New chat|搜尋|Search|設定|Settings|探索|Explore|首頁|Home|登入|Sign in|Log in|升級|Upgrade|方案|Plans?|說明|Help|我的檔案|Files)$/i;
-      const nodes = [...document.querySelectorAll('a[href], [role="link"], [role="button"], button, li')]
-          .filter(e => e.offsetParent !== null);
-      const seen = new Set();
-      const items = [];
-      for (const e of nodes) {
-        const r = e.getBoundingClientRect();
-        if (r.width < 60 || r.height < 16 || r.height > 90) continue;
-        if (r.left > 400) continue;              // 只看左側欄
-        const t = clean(e.innerText);
-        if (!t || t.length > 80 || IGNORE.test(t)) continue;
-        if (seen.has(t)) continue;
-        seen.add(t);
-        items.push(t);
-      }
-      const picked = items.sort().slice(0, 24);
-      let h = 0x811c9dc5;
-      const src = picked.join('|');
-      for (let i = 0; i < src.length; i++) { h ^= src.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
-      return JSON.stringify({n: picked.length, hash: h.toString(16),
-                            items: picked.slice(0, 6), all: picked});
-    })();
+    if (document.visibilityState !== 'visible' || !globalThis.crypto?.subtle) return JSON.stringify([]);
+    const ids = new Set();
+    for (const e of document.querySelectorAll('a[href]')) {
+      const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+      if (r.width < 1 || r.height < 1 || r.left < 0 || r.left > 400 || st.display === 'none' || st.visibility === 'hidden') continue;
+      try {
+        const u = new URL(e.href, location.href);
+        if (u.origin !== location.origin) continue;
+        const m = u.pathname.match(/^\\/(?:chat|chats|conversation|conversations|thread|threads|c)\\/([A-Za-z0-9_-]{16,128})\\/?$/);
+        if (!m || !/[0-9]/.test(m[1])) continue;
+        ids.add(m[1]);
+      } catch (_) {}
+    }
+    const picked = [...ids].sort().slice(0, 64);
+    const enc = new TextEncoder();
+    const digests = await Promise.all(picked.map(async id => {
+      const b = await crypto.subtle.digest('SHA-256', enc.encode('MuseDock-v2:' + id));
+      return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+    }));
+    return JSON.stringify(digests.sort());
     """
 
-    /// 載入後（或切換到該帳號時）重新計算指紋；同一帳號 3 分鐘內不重複算
     func scheduleFingeremit(for index: Int, attempt: Int = 0) {
-        if DEMO { return }
-        guard accounts.indices.contains(index) else { return }
-        let acc = accounts[index]
-        guard acc.loggedIn, let w = webViews[acc.storeID] else { return }
-        guard !fpBusy.contains(acc.storeID) else { return }
-        if let t = fpAt[acc.storeID], Date().timeIntervalSince(t) < 180 { return }
-        fpBusy.insert(acc.storeID)
-        fpAt[acc.storeID] = Date()
-        let storeID = acc.storeID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self, weak w] in
-            guard let self, let w, isMuseHost(w.url?.host) else {
-                self?.fpBusy.remove(storeID); return
+        guard !DEMO, accounts.indices.contains(index), index == current, window.isVisible else { return }
+        let acc = accounts[index], id = acc.storeID
+        guard loginStates[id] == "signedIn", let w = webViews[id], isMuseHost(w.url?.host),
+              fpTokens[id] == nil else { return }
+        if let t = fpAt[id], Date().timeIntervalSince(t) < 180 { return }
+        let token = UUID()
+        fpTokens[id] = token
+        fpBusy.insert(id)
+        fpAt[id] = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.fpTokens[id] == token else { return }
+            self.fpTokens.removeValue(forKey: id)
+            self.fpBusy.remove(id)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak w] in
+            guard let self, self.fpTokens[id] == token else { return }
+            guard let w, self.webViews[id] === w, self.accounts.indices.contains(self.current),
+                  self.accounts[self.current].storeID == id, self.loginStates[id] == "signedIn",
+                  self.window.isVisible, isMuseHost(w.url?.host) else {
+                self.fpTokens.removeValue(forKey: id); self.fpBusy.remove(id); return
             }
-            w.callAsyncJavaScript(self.fingerprintJS, arguments: [:], in: nil, in: .page) { r in
-                self.fpBusy.remove(storeID)
-                guard case .success(let v) = r, let text = v as? String,
+            w.callAsyncJavaScript(self.fingerprintJS, arguments: [:], in: nil, in: .page) { [weak self, weak w] result in
+                guard let self, self.fpTokens[id] == token else { return }
+                self.fpTokens.removeValue(forKey: id); self.fpBusy.remove(id)
+                guard let w, self.webViews[id] === w, self.loginStates[id] == "signedIn",
+                      let idx = self.accounts.firstIndex(where: { $0.storeID == id }), idx == self.current,
+                      self.window.isVisible,
+                      case .success(let value) = result, let text = value as? String,
                       let data = text.data(using: .utf8),
-                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let n = obj["n"] as? Int, let hash = obj["hash"] as? String,
-                      let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }) else { return }
-                let items = (obj["items"] as? [String]) ?? []
-                emit("FP count=\(n)")
-                guard n >= 2 else {
-                    if attempt == 0 {
-                        // 樣本不足：可能清單還沒載完，稍後再試一次
-                        self.fpAt[storeID] = .distantPast
-                        self.scheduleFingeremit(for: idx, attempt: 1)
-                    } else if !self.accounts[idx].fpItems.isEmpty {
-                        // 兩次都拿不到（多半是 WebView 被切走、隱藏頁不 hydrate）：
-                        // 空樣本蓋掉既有指紋會讓重複偵測失效，寧可留著舊的
-                        emit("FP_KEEP name=\(self.accounts[idx].name) n=\(n) keep=\(self.accounts[idx].fpItems.count)")
-                    }
-                    return
+                      let decoded = try? JSONDecoder().decode([String].self, from: data) else { return }
+                let samples = Array(Set(decoded.filter { $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } })).sorted()
+                emit("FP count=\(samples.count)")
+                // A sparse, changed or unrecognized UI must never produce a duplicate warning.
+                let accepted = samples.count >= 5 ? samples : []
+                let fp = accepted.isEmpty ? "" : "v2|\(accepted.count)"
+                if self.accounts[idx].fingerprint != fp || self.accounts[idx].fpItems != accepted {
+                    self.accounts[idx].fingerprint = fp
+                    self.accounts[idx].fpItems = accepted
+                    Store.save(self.accounts)
+                    self.rebuildCards()
+                    self.reportDuplicates()
                 }
-                let fp = "v1|\(n)|\(hash)"
-                let all = (obj["all"] as? [String]) ?? items
-                guard self.accounts[idx].fingerprint != fp || self.accounts[idx].fpItems != all else { return }
-                self.accounts[idx].fingerprint = fp
-                self.accounts[idx].fpItems = all
-                Store.save(self.accounts)
-                self.rebuildCards()
-                self.reportDuplicates()
             }
         }
     }
@@ -1124,10 +1138,10 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         buildMenu()
         guard !dups.isEmpty else { return }
         let text = dups.sorted { accounts[$0.key].slot < accounts[$1.key].slot }
-            .map { "\(accounts[$0.key].slot) 號（\(accounts[$0.key].name)）與 \(accounts[$0.value].slot) 號相同" }
+            .map { "\(accounts[$0.key].slot) 號（\(accounts[$0.key].name)）與 \(accounts[$0.value].slot) 號疑似重複" }
             .joined(separator: "、")
-        statusLabel.stringValue = "⚠︎ 偵測到重複帳號：" + text
-        emit("DUP \(text)")
+        statusLabel.stringValue = "⚠︎ 疑似重複帳號：" + text
+        emit("DUP suspected count=\(dups.count)")
     }
 
     // MARK: 登入狀態即時化
@@ -1137,63 +1151,105 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
       const r = e.getBoundingClientRect(), st = getComputedStyle(e);
       return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
     };
-    if (document.readyState === 'loading' || document.visibilityState === 'hidden') return 'unknown';
+    if (document.readyState !== 'complete' || document.visibilityState !== 'visible') return 'unknown';
     const nodes = [...document.querySelectorAll('button,a,[role="button"]')].filter(visible);
-    const login = nodes.some(e => /^(登入|登錄|註冊|注册|sign in|log in|sign up|create account|continue with (google|facebook|apple))$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+    const label = e => (e.getAttribute('aria-label') || e.innerText || '').trim();
+    const login = nodes.some(e => /^(登入|登錄|註冊|注册|sign in|log in|sign up|create account|continue with (google|facebook|apple))$/i.test(label(e)));
     const password = [...document.querySelectorAll('input[type="password"]')].some(visible);
     const composer = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')].some(visible);
-    if (login || password) return 'signedOut';
-    if (composer && nodes.some(e => /傳送訊息|Send (a )?message|New chat|新對話|新聊天/i.test((e.getAttribute('aria-label') || e.innerText || '').trim()))) return 'signedIn';
+    const send = nodes.some(e => /傳送訊息|發送訊息|Send (a )?message|New chat|New conversation|新對話|新聊天/i.test(label(e)));
+    const authPath = /^\\/(login|signin|sign-in|signup|sign-up|auth)(\\/|$)/i.test(location.pathname);
+    if (composer && send) return (login || password || authPath) ? 'unknown' : 'signedIn';
+    if (password || (authPath && login)) return 'signedOut';
+    if (composer) return 'unknown';
+    if (login) return 'signedOut';
     return 'unknown';
     """
 
-    func scheduleLoginProbe(for index: Int, force: Bool = false) {
-        guard !DEMO, accounts.indices.contains(index), index == current, window.isVisible else { return }
+    func cancelLoginProbe(_ id: String) {
+        loginTokens.removeValue(forKey: id)
+        loginProbeBusy.remove(id)
+        loginProbeAt.removeValue(forKey: id)
+    }
+
+    func scheduleLoginProbe(for index: Int, force: Bool = false, attempt: Int = 0) {
+        guard !DEMO, accounts.indices.contains(index), index == current, window.isVisible,
+              !window.isMiniaturized else { return }
         let id = accounts[index].storeID
-        guard let w = webViews[id], isMuseHost(w.url?.host), !loginProbeBusy.contains(id) else { return }
+        guard let w = webViews[id], isMuseHost(w.url?.host), loginTokens[id] == nil else { return }
         if !force, let t = loginProbeAt[id], Date().timeIntervalSince(t) < loginProbeInterval { return }
         loginProbeBusy.insert(id)
         loginProbeAt[id] = Date()
         let token = UUID()
         loginTokens[id] = token
-        func clear() {
-            guard self.loginTokens[id] == token else { return }
-            self.loginProbeBusy.remove(id)
+        let delays: [Double] = [3, 5, 10, 15]
+        let delay = delays[min(attempt, delays.count - 1)]
+        let finish: (String) -> Void = { [weak self, weak w] raw in
+            guard let self, self.loginTokens[id] == token else { return }
             self.loginTokens.removeValue(forKey: id)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { clear() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak w] in
-            guard let self, let w, self.webViews[id] === w, self.accounts.indices.contains(self.current),
-                  self.accounts[self.current].storeID == id, self.window.isVisible,
-                  isMuseHost(w.url?.host) else { clear(); return }
-            w.callAsyncJavaScript(self.loginProbeJS, arguments: [:], in: nil, in: .page) { [weak self, weak w] result in
-                guard let self, let w, self.loginTokens[id] == token else { return }
-                clear()
-                guard self.webViews[id] === w, let idx = self.accounts.firstIndex(where: { $0.storeID == id }),
-                      self.current == idx, self.window.isVisible else { return }
-                let state: String
-                switch result {
-                case .success(let value): state = value as? String ?? "unknown"
-                case .failure: state = "unknown"
+            self.loginProbeBusy.remove(id)
+            guard let w, self.webViews[id] === w, let idx = self.accounts.firstIndex(where: { $0.storeID == id }),
+                  self.current == idx, self.window.isVisible, !self.window.isMiniaturized else {
+                self.loginProbeAt.removeValue(forKey: id); return
+            }
+            let state = ["signedIn", "signedOut"].contains(raw) ? raw : "unknown"
+            // Require two consecutive signed-out observations before marking an already logged-in account out.
+            let confirmed = state == "signedOut" && self.accounts[idx].loggedIn &&
+                self.loginStates[id] != "pendingOut" ? "pendingOut" : state
+            let prior = self.loginStates[id]
+            self.loginStates[id] = confirmed
+            emit("LOGIN_UI state=\(confirmed == "pendingOut" ? "unknown" : confirmed)")
+            emit("LOGIN_SLOT slot=\(self.accounts[idx].slot) state=\(confirmed) attempt=\(attempt + 1)")
+            var changed = false
+            if confirmed == "signedIn" || confirmed == "signedOut" {
+                let signed = confirmed == "signedIn"
+                self.lastProbe[id] = signed
+                if self.accounts[idx].loggedIn != signed {
+                    self.accounts[idx].loggedIn = signed
+                    changed = true
                 }
-                self.loginStates[id] = state
-                emit("LOGIN_UI state=\(state)")
-                if state == "signedIn" || state == "signedOut" {
-                    let signed = state == "signedIn"
-                    self.lastProbe[id] = signed
-                    if self.accounts[idx].loggedIn != signed {
-                        self.accounts[idx].loggedIn = signed
-                        Store.save(self.accounts)
-                        self.rebuildCards()
-                    }
-                    if signed {
-                        self.scheduleFingeremit(for: idx)
-                        self.scheduleAvatarCapture(for: idx)
-                    }
+                if !signed && (!self.accounts[idx].fingerprint.isEmpty || !self.accounts[idx].fpItems.isEmpty) {
+                    self.accounts[idx].fingerprint = ""; self.accounts[idx].fpItems = []; changed = true
                 }
-                self.statusLabel.stringValue = self.subtitle(for: idx)
+                if changed { Store.save(self.accounts) }
+                if signed {
+                    self.scheduleFingeremit(for: idx)
+                    self.scheduleAvatarCapture(for: idx)
+                }
+            }
+            if changed || prior != confirmed { self.rebuildCards() }
+            self.statusLabel.stringValue = self.subtitle(for: idx)
+            if confirmed == "unknown" || confirmed == "pendingOut" || (confirmed == "signedOut" && attempt == 0) {
+                if attempt + 1 < delays.count {
+                    self.scheduleLoginProbe(for: idx, force: true, attempt: attempt + 1)
+                }
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 10) { finish("unknown") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak w] in
+            guard let self, self.loginTokens[id] == token else { return }
+            guard let w, self.webViews[id] === w, self.accounts.indices.contains(self.current),
+                  self.accounts[self.current].storeID == id, self.window.isVisible,
+                  isMuseHost(w.url?.host) else { finish("unknown"); return }
+            guard !w.isLoading else { finish("unknown"); return }
+            w.callAsyncJavaScript(self.loginProbeJS, arguments: [:], in: nil, in: .page) { result in
+                switch result {
+                case .success(let value): finish(value as? String ?? "unknown")
+                case .failure: finish("unknown")
+                }
+            }
+        }
+    }
+
+    func startLoginRefreshTimer() {
+        loginRefreshTimer?.invalidate()
+        guard !DEMO else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self, self.window.isKeyWindow, self.accounts.indices.contains(self.current) else { return }
+            self.scheduleLoginProbe(for: self.current)
+        }
+        timer.tolerance = 5
+        loginRefreshTimer = timer
     }
 
     /// 抽一幀 AI 夥伴的動畫當卡片頭像。
@@ -1322,9 +1378,9 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     func duplicateMap() -> [Int: Int] {
         let order = accounts.indices.sorted { accounts[$0].slot < accounts[$1].slot }
         var result: [Int: Int] = [:]
-        for (pos, idx) in order.enumerated() where accounts[idx].hasUsableFp {
+        for (pos, idx) in order.enumerated() where accounts[idx].hasUsableFp && loginStates[accounts[idx].storeID] == "signedIn" {
             // 跟編號較小的帳號比，第一個像的就是「原帳號」
-            for prev in order.prefix(pos) where accounts[idx].sameAccount(as: accounts[prev]) {
+            for prev in order.prefix(pos) where loginStates[accounts[prev].storeID] == "signedIn" && accounts[idx].sameAccount(as: accounts[prev]) {
                 result[idx] = prev
                 break
             }
@@ -1348,7 +1404,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                 lastGroup = acc.group
             }
             let dup = dups[idx].map { (slot: accounts[$0].slot, name: accounts[$0].name) }
-            let card = AccountCard(account: acc, index: acc.slot - 1, shortcutModifier: "⌘", duplicateOf: dup)
+            let card = AccountCard(account: acc, index: acc.slot - 1, shortcutModifier: "⌘", duplicateOf: dup, loginState: loginStates[acc.storeID] ?? "unknown")
             card.onClick = { [weak self] in self?.select(idx) }
             card.isSelected = (idx == current)
             temp[idx] = card
@@ -1367,6 +1423,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     func select(_ index: Int) {
         guard index >= 0 && index < accounts.count else { return }
         if accounts.indices.contains(current), current != index {
+            cancelLoginProbe(accounts[current].storeID)
             lastActiveAt[accounts[current].storeID] = Date()
         }
         current = index
@@ -1394,7 +1451,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
         lastActiveAt[accounts[index].storeID] = Date()   // 這個帳號現在是「在用」，不准被釋放
         scheduleFingeremit(for: index)
-        scheduleLoginProbe(for: index)
+        scheduleLoginProbe(for: index, force: true)
         scheduleAvatarCapture(for: index)
         window.title = "MuseDock — \(accounts[index].name)"
         statusLabel.stringValue = subtitle(for: index)
@@ -1887,10 +1944,12 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         loginProbeBusy.remove(storeID)
         fpAt.removeValue(forKey: storeID)
         fpBusy.remove(storeID)
+        fpTokens.removeValue(forKey: storeID)
         avatarBusy.remove(storeID)
         releaseChecks.removeValue(forKey: storeID)
         lastActiveAt.removeValue(forKey: storeID)
         loginStates.removeValue(forKey: storeID)
+        rebuildCards()
         emit("RELEASE reason=\(reason) remain=\(webViews.count)")
         if accounts.indices.contains(current), window.isVisible { statusLabel.stringValue = subtitle(for: current) }
     }
@@ -2098,7 +2157,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         for idx in visualOrder where accounts[idx].slot <= 9 {
             let acc = accounts[idx]
             var title = "\(acc.name)（\(acc.group)）"
-            if let d = dups[idx] { title += "⚠︎ 同 \(accounts[d].slot) 號" }
+            if let d = dups[idx] { title += "⚠︎ 疑似同 \(accounts[d].slot) 號" }
             title += "　⌘\(acc.slot)"
             // keyEquivalent 留空：⌘n 由 GlobalHotKeys（Carbon 全域熱鍵）統一接管，
             // 否則選單會搶在熱鍵之前處理 ⌘n，造成雙重觸發。
@@ -2183,18 +2242,19 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             let acc = accounts[idx]
             let dup = dups[idx]
             var title = "\(acc.name)　⌘\(acc.slot)"
-            if let d = dup { title += "　⚠︎ 同 \(accounts[d].slot) 號" }
+            if let d = dup { title += "　⚠︎ 疑似同 \(accounts[d].slot) 號" }
             let it = NSMenuItem(title: title, action: #selector(statusPick(_:)), keyEquivalent: "")
             it.target = self
             it.tag = idx
             it.state = idx == current ? .on : .off
-            it.image = statusDot(loggedIn: acc.loggedIn)
+            let state = loginStates[acc.storeID] ?? "unknown"
+            it.image = statusDot(state: state)
             var tips: [String] = []
             if !acc.profileDir.isEmpty { tips.append("Chrome \(acc.profileDir)") }
             if acc.email.contains("@") { tips.append(acc.email) }
-            tips.append(acc.loggedIn ? "已登入" : "未登入")
+            tips.append(loginIndicatorText(state, lastKnown: acc.loggedIn))
             if let d = dup {
-                tips.append("與 \(accounts[d].slot) 號（\(accounts[d].name)）是同一個 Muse 帳號")
+                tips.append("疑似與 \(accounts[d].slot) 號重複；請自行確認")
             }
             it.toolTip = tips.joined(separator: " · ")
             menu.addItem(it)
@@ -2228,11 +2288,11 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                      keyEquivalent: "q")
     }
 
-    private func statusDot(loggedIn: Bool) -> NSImage {
+    private func statusDot(state: String) -> NSImage {
         let d: CGFloat = 9
         let img = NSImage(size: NSSize(width: d, height: d))
         img.lockFocus()
-        (loggedIn ? NSColor.systemGreen : NSColor.tertiaryLabelColor).setFill()
+        loginIndicatorColor(state).setFill()
         NSBezierPath(ovalIn: NSRect(x: 0.5, y: 0.5, width: d - 1, height: d - 1)).fill()
         img.unlockFocus()
         return img
@@ -2251,7 +2311,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         if accounts.indices.contains(current), webViews[accounts[current].storeID] == nil { select(current) }
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { restoreCurrentIfNeeded() }
+    func windowDidBecomeKey(_ notification: Notification) { restoreCurrentIfNeeded(); scheduleLoginProbe(for: current, force: true) }
     func windowDidDeminiaturize(_ notification: Notification) { restoreCurrentIfNeeded() }
     func windowWillClose(_ notification: Notification) { hiddenSince = Date() }
 
@@ -2946,11 +3006,20 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let idx = accounts.firstIndex(where: { webViews[$0.storeID] === webView }) else { return }
+        let id = accounts[idx].storeID
+        cancelLoginProbe(id)
+        fpTokens.removeValue(forKey: id); fpBusy.remove(id); fpAt.removeValue(forKey: id)
+        loginStates[id] = "unknown"
+        rebuildCards()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if isMuseHost(webView.url?.host),
            let idx = accounts.firstIndex(where: { webViews[$0.storeID] === webView }) {
             scheduleFingeremit(for: idx)
-            scheduleLoginProbe(for: idx)
+            scheduleLoginProbe(for: idx, force: true)
             scheduleAvatarCapture(for: idx)
             scheduleComposerFocus(for: idx)   // 頁面載完才有 composer，這裡再試一次
         }
@@ -3265,7 +3334,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     func subtitle(for index: Int) -> String {
         let acc = accounts[index]
         let state = loginStates[acc.storeID] ?? "unknown"
-        let label = state == "signedIn" ? "頁面顯示已登入" : state == "signedOut" ? "請登入" : "登入狀態待確認"
+        let label = loginIndicatorText(state, lastKnown: acc.loggedIn)
         let base = "⌘\(acc.slot) 切換 · \(acc.name) · \(label) · 網頁 \(webViews.count)"
         guard Store.frozen else { return base }
         return base + " · ⚠︎ 資料檔毀損，本次不寫入"
