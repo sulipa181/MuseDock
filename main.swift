@@ -2,6 +2,12 @@ import AppKit
 import WebKit
 import Carbon.HIToolbox
 import ServiceManagement
+import Darwin
+
+func isMuseHost(_ host: String?) -> Bool {
+    guard let host = host?.lowercased() else { return false }
+    return host == "muse.ai" || host.hasSuffix(".muse.ai")
+}
 
 // MARK: - 帳號資料
 
@@ -80,6 +86,7 @@ enum Store {
         let d = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/MuseDock", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: d.path)
         return d
     }()
     static var file: URL { dir.appendingPathComponent("accounts.json") }
@@ -102,7 +109,7 @@ enum Store {
     /// 在 flock 保護下執行。拿不到鎖就直接執行——寧可寫，也不能把 UI 卡住。
     @discardableResult
     static func withLock<T>(_ op: Int32, _ body: () -> T) -> T {
-        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return body() }
         flock(fd, op)
         defer { flock(fd, LOCK_UN); close(fd) }
@@ -111,13 +118,19 @@ enum Store {
 
     static func load() -> [Account] {
         // 讀取持共享鎖：避開另一行程 rename 的瞬間
+        if FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
         let data: Data? = withLock(LOCK_SH) {
             let d = try? Data(contentsOf: file)
             lastDigest = d.map(digest)
             return d
         }
         if let data,
-           var list = try? JSONDecoder().decode([Account].self, from: data) {
+           var list = try? JSONDecoder().decode([Account].self, from: data),
+           list.allSatisfy({ UUID(uuidString: $0.storeID) != nil }),
+           Set(list.map { $0.storeID.lowercased() }).count == list.count,
+           Set(list.filter { $0.slot > 0 }.map(\.slot)).count == list.filter({ $0.slot > 0 }).count {
             var next = (list.map(\.slot).max() ?? 0) + 1
             var changed = false
             for i in list.indices where list[i].slot <= 0 {
@@ -133,11 +146,16 @@ enum Store {
         //   · 有檔案但解不出  → 可能是未來版本新增的必填欄位、外部改壞、編碼問題。
         //     此時寫入佔位帳號＝把使用者所有帳號連 storeID、指紋一起無聲刪掉。
         //     v0.12 的原子寫只擋得住「半截檔案」，擋不住這一類。
-        if let data, !data.isEmpty {
+        if let data {
             frozen = true
             brokenBackup = quarantine(data)
             emit("STORE_BROKEN accounts.json 有 \(data.count)B 但解不出結構；已備份為 \(brokenBackup ?? "備份失敗")，本次不寫入")
             // 給 UI 一個能開的畫面；這個結果永遠不會被存回去（save 已被 frozen 擋下）
+            return seedAccounts()
+        }
+        if FileManager.default.fileExists(atPath: file.path) {
+            frozen = true
+            emit("STORE_BROKEN unreadable account file; refusing writes")
             return seedAccounts()
         }
         // 首次啟動的佔位帳號：讓使用者有卡片可以直接匯入，名字之後可改
@@ -161,6 +179,7 @@ enum Store {
         let url = dir.appendingPathComponent(name)
         do {
             try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         } catch {
             emit("STORE_BROKEN_ERR 備份失敗 \(error.localizedDescription)")
             return nil
@@ -197,21 +216,27 @@ enum Store {
             emit("STORE_SAVE_ERR encode failed count=\(list.count)")
             return
         }
-        withLock(LOCK_EX) {
-            // 別的行程改過檔 → 這次寫入會蓋掉它。蓋是蓋，但要留下痕跡，
-            // 否則就是「帳號無聲消失」，只能靠猜。
-            if lastDigest != nil, let existing = try? Data(contentsOf: file),
-               digest(existing) != lastDigest {
-                emit("STORE_CONFLICT 檔案已被其他行程改過（磁碟 \(existing.count)B / 本次 \(data.count)B），以本次為準")
-            }
-            do {
-                // .atomic：先寫同目錄暫存檔再 rename。中途被 kill 不會留下半截 JSON，
-                // 讀取端永遠只會看到「舊的完整檔」或「新的完整檔」。
-                try data.write(to: file, options: .atomic)
-                lastDigest = digest(data)
-            } catch {
-                emit("STORE_SAVE_ERR \(error.localizedDescription)")
-            }
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { emit("STORE_SAVE_ERR lock open"); return }
+        guard flock(fd, LOCK_EX) == 0 else { close(fd); emit("STORE_SAVE_ERR lock acquire"); return }
+        defer { flock(fd, LOCK_UN); close(fd) }
+        let existing = try? Data(contentsOf: file)
+        if let existing, digest(existing) != lastDigest {
+            frozen = true
+            emit("STORE_CONFLICT external change; refusing overwrite")
+            return
+        }
+        if existing == nil && (lastDigest != nil || FileManager.default.fileExists(atPath: file.path)) {
+            frozen = true
+            emit("STORE_CONFLICT missing or unreadable account file; refusing overwrite")
+            return
+        }
+        do {
+            try data.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            lastDigest = digest(data)
+        } catch {
+            emit("STORE_SAVE_ERR \(error.localizedDescription)")
         }
     }
 
@@ -585,7 +610,7 @@ final class AccountCard: NSView {
         } else if hasEmail {
             subText = account.email
         } else {
-            subText = account.loggedIn ? "已登入 · cookie 匯入" : "未登入"
+            subText = account.loggedIn ? "上次顯示已登入" : "登入待確認"
         }
         let sub = NSTextField(labelWithString: subText)
         sub.font = .systemFont(ofSize: 11)
@@ -696,9 +721,9 @@ final class GlobalHotKeys {
 
     private var handler: EventHandlerRef?
 
-    func register(count: Int) {
+    func register(slots: [Int]) {
         unregister()
-        guard count > 0, let onPress else { return }
+        guard !slots.isEmpty, onPress != nil else { return }
 
         // 安裝事件處理器：收到我們註冊的熱鍵就回呼 onPress
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
@@ -715,11 +740,12 @@ final class GlobalHotKeys {
             return noErr
         }, 1, &eventType, selfPtr, &handler)
 
-        for n in 1...min(count, 9) {
+        let keys = [kVK_ANSI_1,kVK_ANSI_2,kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,kVK_ANSI_6,kVK_ANSI_7,kVK_ANSI_8,kVK_ANSI_9]
+        for n in Set(slots).filter({ (1...9).contains($0) }) {
             var hotKeyID = EventHotKeyID(signature: OSType(0x4D555344), id: UInt32(n)) // "MUSD"
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(
-                UInt32(kVK_ANSI_1) + UInt32(n - 1),
+                UInt32(keys[n - 1]),
                 UInt32(cmdKey),
                 hotKeyID,
                 GetApplicationEventTarget(),
@@ -738,7 +764,7 @@ final class GlobalHotKeys {
 
 // MARK: - 主控
 
-final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate {
+final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let window: NSWindow
     var accounts: [Account]
     var webViews: [String: WKWebView] = [:]
@@ -758,8 +784,16 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     let loginProbeInterval: TimeInterval = 180
     /// 閒置多久釋放非當前帳號的 WebView（秒）。10 分鐘＝「切回去不痛」與「省記憶體」的折中。
     var idleReleaseAfter: TimeInterval {
-        Double(ProcessInfo.processInfo.environment["MUSE_IDLE_RELEASE_SEC"] ?? "") ?? 600
+        if let raw = ProcessInfo.processInfo.environment["MUSE_IDLE_RELEASE_SEC"],
+           let seconds = Double(raw), seconds.isFinite, seconds >= 0 { return seconds }
+        let saved = UserDefaults.standard.object(forKey: "idleReleaseSeconds") as? Int ?? 180
+        return [0, 60, 180, 300, 600, -1].contains(saved) ? (saved < 0 ? .infinity : Double(saved)) : 180
     }
+    var hiddenSince: Date?
+    var releaseChecks: [String: UUID] = [:]
+    var recoveryAt: [String: Date] = [:]
+    var loginStates: [String: String] = [:]
+    var loginTokens: [String: UUID] = [:]
     /// 各 storeID 最後一次被選取的時間
     var lastActiveAt: [String: Date] = [:]
     /// 掃描閒置帳號的計時器
@@ -815,6 +849,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
 
         super.init()
+        window.delegate = self
 
         let root = CanvasView()
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -941,7 +976,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             contentHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
 
-        syncChromeIdentity()
+        // Do not scan browser profile data on startup; normal web login is preferred.
         rebuildCards()
         buildMenu()
         setupStatusItem()
@@ -970,9 +1005,9 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         }
 
 
-        window.makeKeyAndOrderFront(nil)
-        activateAppRetry()
-        startIdleTimer()
+        if RESOURCE_SELFTEST { window.orderBack(nil) }
+        else { window.makeKeyAndOrderFront(nil); activateAppRetry() }
+        if !RESOURCE_SELFTEST { startIdleTimer() }
         if accounts.isEmpty {
             showEmptyState()
         } else {
@@ -1047,7 +1082,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         fpAt[acc.storeID] = Date()
         let storeID = acc.storeID
         DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self, weak w] in
-            guard let self, let w, w.url?.host?.contains("muse.ai") == true else {
+            guard let self, let w, isMuseHost(w.url?.host) else {
                 self?.fpBusy.remove(storeID); return
             }
             w.callAsyncJavaScript(self.fingerprintJS, arguments: [:], in: nil, in: .page) { r in
@@ -1058,7 +1093,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                       let n = obj["n"] as? Int, let hash = obj["hash"] as? String,
                       let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }) else { return }
                 let items = (obj["items"] as? [String]) ?? []
-                emit("FP name=\(self.accounts[idx].name) n=\(n) hash=\(hash) items=\(items.prefix(3))")
+                emit("FP count=\(n)")
                 guard n >= 2 else {
                     if attempt == 0 {
                         // 樣本不足：可能清單還沒載完，稍後再試一次
@@ -1098,66 +1133,65 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     // MARK: 登入狀態即時化
 
     private let loginProbeJS = """
-    return await (async () => {
-      let apiStatus = 0, apiBody = '';
-      for (const p of ['/api/me', '/api/user', '/api/session']) {
-        try {
-          const r = await fetch(p, {credentials: 'include'});
-          apiStatus = r.status;
-          const t = await r.text();
-          if (r.status !== 404) { apiBody = p + ' => ' + t.slice(0, 160); break; }
-        } catch (e) { apiBody = 'err ' + e.message; }
-      }
-      const b = document.body;
-      const html = b ? b.innerHTML : '';
-      const hasSend = /傳送訊息|Send message|Send a message/i.test(html);
-      const loggedIn = apiStatus !== 401 && !/Authentication required/.test(apiBody) && hasSend;
-      return JSON.stringify({ loggedIn, api: apiStatus, hasSend,
-                              visibility: document.visibilityState,
-                              url: location.href, apiBody });
-    })();
+    const visible = e => {
+      const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+      return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+    };
+    if (document.readyState === 'loading' || document.visibilityState === 'hidden') return 'unknown';
+    const nodes = [...document.querySelectorAll('button,a,[role="button"]')].filter(visible);
+    const login = nodes.some(e => /^(登入|登錄|註冊|注册|sign in|log in|sign up|create account|continue with (google|facebook|apple))$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+    const password = [...document.querySelectorAll('input[type="password"]')].some(visible);
+    const composer = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')].some(visible);
+    if (login || password) return 'signedOut';
+    if (composer && nodes.some(e => /傳送訊息|Send (a )?message|New chat|新對話|新聊天/i.test((e.getAttribute('aria-label') || e.innerText || '').trim()))) return 'signedIn';
+    return 'unknown';
     """
 
-    /// 探測某個帳號現在的登入狀態，並回寫 `loggedIn`。
-    /// 只在「當前、且視窗可見」的帳號上跑：隱藏時 Next.js 不 hydrate，DOM 沒有輸入框會被誤判成登出。
     func scheduleLoginProbe(for index: Int, force: Bool = false) {
-        if DEMO { return }        // 示範資料沒有真的 cookie，探測只會把圓點刷成灰色
-        guard accounts.indices.contains(index), index == current else { return }
-        guard window.isVisible else { return }
-        let acc = accounts[index]
-        guard let w = webViews[acc.storeID], w.url?.host?.contains("muse.ai") == true else { return }
-        guard !loginProbeBusy.contains(acc.storeID) else { return }
-        if !force, let t = loginProbeAt[acc.storeID],
-           Date().timeIntervalSince(t) < loginProbeInterval { return }
-        loginProbeBusy.insert(acc.storeID)
-        loginProbeAt[acc.storeID] = Date()
-        let storeID = acc.storeID
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak w] in
-            guard let self, let w, w.url?.host?.contains("muse.ai") == true else {
-                self?.loginProbeBusy.remove(storeID)
-                return
-            }
-            w.callAsyncJavaScript(self.loginProbeJS, arguments: [:], in: nil, in: .page) { r in
-                self.loginProbeBusy.remove(storeID)
-                guard case .success(let v) = r, let text = v as? String,
-                      let data = text.data(using: .utf8),
-                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }) else { return }
-                let loggedIn = (obj["loggedIn"] as? Bool) ?? false
-                let api = (obj["api"] as? Int) ?? 0
-                self.lastProbe[storeID] = loggedIn
-                let changed = self.accounts[idx].loggedIn != loggedIn
-                emit("LOGIN_PROBE name=\(self.accounts[idx].name) loggedIn=\(loggedIn) api=\(api) changed=\(changed)")
-                guard changed else { return }
-                self.accounts[idx].loggedIn = loggedIn
-                Store.save(self.accounts)
-                self.rebuildCards()
-                if idx == self.current {
-                    self.statusLabel.stringValue = loggedIn
-                        ? "\(self.accounts[idx].name) 已登入"
-                        : "⚠︎ \(self.accounts[idx].name) 的登入已失效（cookie 可能過期）"
+        guard !DEMO, accounts.indices.contains(index), index == current, window.isVisible else { return }
+        let id = accounts[index].storeID
+        guard let w = webViews[id], isMuseHost(w.url?.host), !loginProbeBusy.contains(id) else { return }
+        if !force, let t = loginProbeAt[id], Date().timeIntervalSince(t) < loginProbeInterval { return }
+        loginProbeBusy.insert(id)
+        loginProbeAt[id] = Date()
+        let token = UUID()
+        loginTokens[id] = token
+        func clear() {
+            guard self.loginTokens[id] == token else { return }
+            self.loginProbeBusy.remove(id)
+            self.loginTokens.removeValue(forKey: id)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { clear() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak w] in
+            guard let self, let w, self.webViews[id] === w, self.accounts.indices.contains(self.current),
+                  self.accounts[self.current].storeID == id, self.window.isVisible,
+                  isMuseHost(w.url?.host) else { clear(); return }
+            w.callAsyncJavaScript(self.loginProbeJS, arguments: [:], in: nil, in: .page) { [weak self, weak w] result in
+                guard let self, let w, self.loginTokens[id] == token else { return }
+                clear()
+                guard self.webViews[id] === w, let idx = self.accounts.firstIndex(where: { $0.storeID == id }),
+                      self.current == idx, self.window.isVisible else { return }
+                let state: String
+                switch result {
+                case .success(let value): state = value as? String ?? "unknown"
+                case .failure: state = "unknown"
                 }
+                self.loginStates[id] = state
+                emit("LOGIN_UI state=\(state)")
+                if state == "signedIn" || state == "signedOut" {
+                    let signed = state == "signedIn"
+                    self.lastProbe[id] = signed
+                    if self.accounts[idx].loggedIn != signed {
+                        self.accounts[idx].loggedIn = signed
+                        Store.save(self.accounts)
+                        self.rebuildCards()
+                    }
+                    if signed {
+                        self.scheduleFingeremit(for: idx)
+                        self.scheduleAvatarCapture(for: idx)
+                    }
+                }
+                self.statusLabel.stringValue = self.subtitle(for: idx)
             }
         }
     }
@@ -1175,7 +1209,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let storeID = acc.storeID
         if !avatarForce, AvatarStore.image(for: storeID) != nil { return }
         // 隱藏的 WebView 不會解碼影片（videoWidth 永遠 0），必須是顯示中的那個
-        guard let w = webViews[storeID], w.url?.host?.contains("muse.ai") == true, w.window != nil else { return }
+        guard let w = webViews[storeID], isMuseHost(w.url?.host), w.window != nil else { return }
         guard !avatarBusy.contains(storeID) else { return }
         if let t = avatarAt[storeID], Date().timeIntervalSince(t) < 60 { return }
         avatarBusy.insert(storeID)
@@ -1183,7 +1217,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
         let delay: TimeInterval = attempt == 0 ? 8 : 5
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak w] in
-            guard let self, let w, w.url?.host?.contains("muse.ai") == true else {
+            guard let self, let w, isMuseHost(w.url?.host) else {
                 self?.avatarBusy.remove(storeID)
                 return
             }
@@ -1332,7 +1366,11 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
     func select(_ index: Int) {
         guard index >= 0 && index < accounts.count else { return }
+        if accounts.indices.contains(current), current != index {
+            lastActiveAt[accounts[current].storeID] = Date()
+        }
         current = index
+        hiddenSince = nil
         for (i, card) in cards.enumerated() { card.isSelected = (i == index) }
         contentHost.subviews.forEach { $0.removeFromSuperview() }
 
@@ -1350,7 +1388,10 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         // 明確把焦點交還給新的 WebView；WKWebView 會在內部轉給 WKContentView，
         // 它記得的 DOM 焦點（例如上次停在輸入框）也一併回來。
         window.makeFirstResponder(w)
-        if w.url == nil { w.load(URLRequest(url: url)) }
+        if w.url == nil {
+            if DEMO { w.loadHTMLString("<html><body><textarea></textarea></body></html>", baseURL: nil) }
+            else { w.load(URLRequest(url: url)) }
+        }
         lastActiveAt[accounts[index].storeID] = Date()   // 這個帳號現在是「在用」，不准被釋放
         scheduleFingeremit(for: index)
         scheduleLoginProbe(for: index)
@@ -1358,6 +1399,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         window.title = "MuseDock — \(accounts[index].name)"
         statusLabel.stringValue = subtitle(for: index)
         scheduleComposerFocus(for: index)
+        if idleReleaseAfter == 0 { releaseIdleWebViews() }
         if KEYTEST {
             reportKeyRoute("idx=\(index) slot=\(accounts[index].slot) t=0")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -1698,22 +1740,30 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
               let w = webViews[accounts[current].storeID] else {
             forwardPaste(); return
         }
+        let id = accounts[current].storeID
+        let changeCount = NSPasteboard.general.changeCount
         var forwarded = false
         func forwardOnce() {
             guard !forwarded else { return }
             forwarded = true
-            forwardPaste()
+            guard self.accounts.indices.contains(self.current), self.accounts[self.current].storeID == id,
+                  self.webViews[id] === w, w.window === self.window, self.window.isKeyWindow,
+                  NSPasteboard.general.changeCount == changeCount else { return }
+            var responder = self.window.firstResponder as? NSView
+            while let v = responder, v !== w { responder = v.superview }
+            guard responder === w else { return }
+            self.forwardPaste()
         }
         w.callAsyncJavaScript(pasteJS, arguments: [:], in: nil, in: .page) { r in
             var wait = 0.5
             switch r {
             case .success(let v):
                 let state = (v as? String) ?? "?"
-                emit("PASTE_ROUTE name=\(self.accounts[self.current].name) focus=\(state)")
+                emit("PASTE_ROUTE focus=\(state)")
                 // 焦點本來就在輸入框 → EditorState 是對的，立刻貼，不讓使用者等
                 if state.hasPrefix("already") { wait = 0 }
             case .failure(let e):
-                emit("PASTE_ROUTE name=\(self.accounts[self.current].name) js=\(e.localizedDescription.prefix(40))")
+                emit("PASTE_ROUTE js=\(e.localizedDescription.prefix(40))")
             }
             // 剛改過焦點的話，WebKit 內部的 EditorState 要一次 IPC 往返才跟上；
             // 立刻 paste: 會貼到舊位置（實測 0.15s 不夠、0.5s 可以）
@@ -1740,15 +1790,17 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let work = DispatchWorkItem { [weak self] in
             guard let self, accounts.indices.contains(self.current), self.current == index,
                   let w = self.webViews[storeID], w.window != nil else { return }
-            w.callAsyncJavaScript(self.composerJS, arguments: [:], in: nil, in: .page) { r in
+            w.callAsyncJavaScript(self.composerJS, arguments: [:], in: nil, in: .page) { [weak self, weak w] r in
+                guard let self, let w, self.webViews[storeID] === w,
+                      let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }), idx == self.current else { return }
                 let state: String
                 switch r {
                 case .success(let v): state = (v as? String) ?? "?"
                 case .failure(let e): state = "err:\(e.localizedDescription.prefix(50))"
                 }
-                emit("FOCUS name=\(self.accounts[index].name) attempt=\(attempt) state=\(state)")
+                emit("FOCUS attempt=\(attempt) state=\(state)")
                 if (state == "none" || state.hasPrefix("err")), attempt < 2 {
-                    self.scheduleComposerFocus(for: index, attempt: attempt + 1)
+                    self.scheduleComposerFocus(for: idx, attempt: attempt + 1)
                 }
             }
         }
@@ -1761,46 +1813,88 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     /// tick 取「釋放門檻的 1/5」：預設 10 分鐘 → 每 60 秒掃一次；
     /// 自測設 10 秒 → 每 2 秒掃一次，不必等一分鐘才知道有沒有生效。
     func startIdleTimer() {
-        let tick = min(60, max(1, idleReleaseAfter / 5))
         idleTimer?.invalidate()
+        guard idleReleaseAfter.isFinite else { return }
+        let tick = min(30, max(1, idleReleaseAfter / 5))
         let t = Timer.scheduledTimer(withTimeInterval: tick, repeats: true) { [weak self] _ in
             self?.releaseIdleWebViews()
         }
-        t.tolerance = tick * 0.2        // 省電：允許系統合併計時器
+        t.tolerance = tick * 0.2
         idleTimer = t
-        emit("IDLE_TIMER tick=\(Int(tick))s releaseAfter=\(Int(idleReleaseAfter))s")
+        emit("IDLE_TIMER tick=\(tick)s releaseAfter=\(idleReleaseAfter)s")
     }
 
     func releaseIdleWebViews() {
-        guard !accounts.isEmpty, accounts.indices.contains(current) else { return }
-        let keep = accounts[current].storeID
+        guard idleReleaseAfter.isFinite, accounts.indices.contains(current) else { return }
         let now = Date()
-        // 先收成陣列再處理：走訪字典的同時改字典不安全
-        let candidates = webViews.keys.filter { $0 != keep }
-        for storeID in candidates {
-            let idle = now.timeIntervalSince(lastActiveAt[storeID] ?? now)
-            guard idle >= idleReleaseAfter else { continue }
-            releaseWebView(storeID: storeID, reason: "idle=\(Int(idle))s")
+        let keep = accounts[current].storeID
+        let visible = window.isVisible && !window.isMiniaturized
+        if visible { hiddenSince = nil }
+        else if hiddenSince == nil { hiddenSince = now }
+        for id in Array(webViews.keys) {
+            if id == keep {
+                guard !visible, let since = hiddenSince, now.timeIntervalSince(since) >= idleReleaseAfter else { continue }
+            } else {
+                guard now.timeIntervalSince(lastActiveAt[id] ?? now) >= idleReleaseAfter else { continue }
+            }
+            considerRelease(id)
         }
     }
 
-    /// 丟掉 WebView，但**保留 storeID 與磁碟上的 WKWebsiteDataStore**：
-    /// 下次切回來 cookie 還在，等於只是重新載入頁面，不會被登出。
+    private func considerRelease(_ id: String) {
+        guard let w = webViews[id], !w.isLoading, releaseChecks[id] == nil,
+              DEMO || isMuseHost(w.url?.host) else { return }
+        let token = UUID()
+        releaseChecks[id] = token
+        let stamp = lastActiveAt[id]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            if self?.releaseChecks[id] == token { self?.releaseChecks.removeValue(forKey: id) }
+        }
+        let js = """
+        if (document.readyState !== 'complete') return false;
+        const fields = [...document.querySelectorAll('textarea,input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]),[contenteditable="true"],[role="textbox"]')];
+        if (fields.some(e => ((e.value || (e.isContentEditable ? e.innerText : '') || '').trim().length > 0) || (e.files && e.files.length))) return false;
+        if (document.querySelector('[aria-busy="true"],[data-state="loading"]')) return false;
+        if ([...document.querySelectorAll('button')].some(e => /stop (generating|generation|task|response)|停止(生成|任務|回覆)/i.test(e.getAttribute('aria-label') || e.innerText || ''))) return false;
+        return true;
+        """
+        w.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self, weak w] result in
+            guard let self, let w, self.webViews[id] === w, self.releaseChecks[id] == token else { return }
+            self.releaseChecks.removeValue(forKey: id)
+            guard case .success(let value) = result, value as? Bool == true,
+                  self.lastActiveAt[id] == stamp, self.idleReleaseAfter.isFinite,
+                  self.accounts.indices.contains(self.current) else { return }
+            let isCurrent = self.accounts[self.current].storeID == id
+            if isCurrent {
+                guard !self.window.isVisible || self.window.isMiniaturized,
+                      let since = self.hiddenSince,
+                      Date().timeIntervalSince(since) >= self.idleReleaseAfter else { return }
+            } else {
+                guard let stamp, Date().timeIntervalSince(stamp) >= self.idleReleaseAfter else { return }
+            }
+            self.releaseWebView(storeID: id, reason: "idle")
+        }
+    }
+
     func releaseWebView(storeID: String, reason: String) {
         guard let w = webViews.removeValue(forKey: storeID) else { return }
         w.stopLoading()
-        w.navigationDelegate = nil      // 斷開 delegate，讓 WKWebView 能被完整回收
+        w.navigationDelegate = nil
         w.removeFromSuperview()
-        // 重建的頁面是全新載入，舊的節流／忙碌標記不該延用，否則登入狀態會停在釋放前
+        focusWork.removeValue(forKey: storeID)?.cancel()
         loginProbeAt.removeValue(forKey: storeID)
+        loginTokens.removeValue(forKey: storeID)
+        loginProbeBusy.remove(storeID)
         fpAt.removeValue(forKey: storeID)
-        avatarBusy.remove(storeID)          // 抽幀的閉包會因 webView 消失而提前返回
-        let name = accounts.first(where: { $0.storeID == storeID })?.name ?? "?"
-        emit("RELEASE name=\(name) \(reason) remain=\(webViews.count)")
+        fpBusy.remove(storeID)
+        avatarBusy.remove(storeID)
+        releaseChecks.removeValue(forKey: storeID)
+        lastActiveAt.removeValue(forKey: storeID)
+        loginStates.removeValue(forKey: storeID)
+        emit("RELEASE reason=\(reason) remain=\(webViews.count)")
+        if accounts.indices.contains(current), window.isVisible { statusLabel.stringValue = subtitle(for: current) }
     }
 
-    /// 自測：`MUSE_IDLE_TEST=1 MUSE_IDLE_RELEASE_SEC=10`
-    /// 開 1 號 → 切到 2 號 → 等門檻過去，1 號的 WebView 應該被釋放、2 號留下。
     func runIdleTest() {
         guard accounts.count >= 2 else { emit("IDLE_TEST need two accounts"); exit(9) }
         // 自測要走真實路徑（選單 → 回應鏈），所以視窗必須是 key；
@@ -1896,7 +1990,9 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let acc = accounts[index]
         if let w = webViews[acc.storeID] { return w }
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: acc.storeID)!)
+        if DEMO { cfg.websiteDataStore = .nonPersistent() }
+        else if let id = UUID(uuidString: acc.storeID) { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
+        else { cfg.websiteDataStore = .nonPersistent() }
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         if PROBE_MODE {
             let probe = """
@@ -2027,9 +2123,25 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let browser = NSMenuItem(title: "在瀏覽器打開", action: #selector(openInBrowser), keyEquivalent: "o")
         browser.target = self
         viewMenu.addItem(browser)
+        viewMenu.addItem(.separator())
+        let resource = NSMenuItem(title: "記憶體管理", action: nil, keyEquivalent: "")
+        let resourceMenu = NSMenu()
+        for (label, seconds) in [("極致節省（切換即釋放）", 0), ("閒置 1 分鐘", 60), ("平衡（3 分鐘）", 180), ("閒置 5 分鐘", 300), ("閒置 10 分鐘", 600), ("效能優先（保持載入）", -1)] {
+            let item = NSMenuItem(title: label, action: #selector(setMemoryMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = seconds
+            item.state = (seconds < 0 ? !idleReleaseAfter.isFinite : idleReleaseAfter == Double(seconds)) ? .on : .off
+            resourceMenu.addItem(item)
+        }
+        resource.submenu = resourceMenu
+        viewMenu.addItem(resource)
+        let stats = NSMenuItem(title: "目前資源使用", action: #selector(showResourceUsage), keyEquivalent: "")
+        stats.target = self
+        viewMenu.addItem(stats)
         viewItem.submenu = viewMenu
 
         NSApp.mainMenu = main
+        if NSApp.isActive && !RESOURCE_SELFTEST { globalHotKeys.register(slots: accounts.map(\.slot)) }
     }
 
     // MARK: - 選單列常駐
@@ -2130,8 +2242,18 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         activateAppRetry()
         window.makeKeyAndOrderFront(nil)
         // 視窗重新可見時補一次探測（隱藏時 Next.js 不 hydrate，量不準）
-        scheduleLoginProbe(for: current)
+        restoreCurrentIfNeeded()
+        scheduleLoginProbe(for: current, force: true)
     }
+
+    func restoreCurrentIfNeeded() {
+        hiddenSince = nil
+        if accounts.indices.contains(current), webViews[accounts[current].storeID] == nil { select(current) }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { restoreCurrentIfNeeded() }
+    func windowDidDeminiaturize(_ notification: Notification) { restoreCurrentIfNeeded() }
+    func windowWillClose(_ notification: Notification) { hiddenSince = Date() }
 
     // MARK: 開機自動啟動
 
@@ -2278,7 +2400,33 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     @objc func switchTo(_ sender: NSMenuItem) {
         select(sender.tag)
     }
-    @objc func reloadPage() { webView(for: current).reload() }
+    @objc func reloadPage() {
+        guard accounts.indices.contains(current) else { return }
+        if let w = webViews[accounts[current].storeID] { w.reload() }
+        else { select(current) }
+    }
+
+    @objc func setMemoryMode(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(sender.tag, forKey: "idleReleaseSeconds")
+        startIdleTimer()
+        releaseIdleWebViews()
+        buildMenu()
+    }
+
+    @objc func showResourceUsage() {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        let rss = result == KERN_SUCCESS ? "\(info.resident_size / 1048576) MiB" : "無法取得"
+        let alert = NSAlert()
+        alert.messageText = "MuseDock 資源使用"
+        alert.informativeText = "主程序記憶體：\(rss)\n載入中的帳號網頁：\(webViews.count) / \(accounts.count)\n不含 WebKit 子程序；完整記憶體請以活動監視器為準。"
+        alert.runModal()
+    }
 
     @objc func openInBrowser() {
         guard !accounts.isEmpty else { return }
@@ -2288,7 +2436,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     @objc func addAccount() {
         let alert = NSAlert()
         alert.messageText = "新增 Muse 帳號"
-        alert.informativeText = "建立後會開啟一個獨立的隔離空間，可再用「匯入 Cookie」帶入登入態。"
+        alert.informativeText = "建立後會開啟獨立隔離空間，請在 Muse 網頁正常登入。"
         alert.addButton(withTitle: "建立")
         alert.addButton(withTitle: "取消")
         let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 60))
@@ -2346,7 +2494,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
     /// 真正執行刪除（含清空 WebKit 資料目錄）。UI 與自測入口共用同一份。
     func performDelete(at index: Int, onPurged: ((_ removed: Bool, _ detail: String) -> Void)? = nil) {
-        guard accounts.indices.contains(index) else { return }
+        guard !Store.frozen, accounts.indices.contains(index) else { return }
         let acc = accounts[index]
 
         webViews[acc.storeID]?.stopLoading()
@@ -2414,7 +2562,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     /// 清除某個帳號的網站資料（保留帳號），同樣補刀刪掉 WebKit 留下的快取目錄。
     /// 與 `performDelete` 的差別：這裡帳號還在，所以清完會重建一個乾淨的 WebView。
     func wipeAccount(at index: Int, done: ((_ removed: Bool, _ detail: String) -> Void)? = nil) {
-        guard accounts.indices.contains(index) else { done?(false, "invalid index"); return }
+        guard !Store.frozen, accounts.indices.contains(index) else { done?(false, "invalid index or frozen store"); return }
         let acc = accounts[index]
         let storeID = acc.storeID
         guard let uuid = UUID(uuidString: storeID) else {
@@ -2432,7 +2580,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                 AvatarStore.remove(for: storeID)
                 self.avatarBusy.remove(storeID)
                 self.avatarAt.removeValue(forKey: storeID)
-                if self.accounts.indices.contains(index) { self.accounts[index].loggedIn = false }
+                if let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }) { self.accounts[idx].loggedIn = false }
                 Store.save(self.accounts)
                 self.rebuildCards()
                 self.statusLabel.stringValue = "已清除 \(acc.name) 的網站資料，正在清快取目錄…"
@@ -2445,8 +2593,8 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                         : "已清除 \(acc.name) 的資料，但目錄殘留（\(detail)）"
                     emit("WIPE slot=\(acc.slot) store=\(storeID) removedDir=\(removed) \(detail)")
                     // 重建乾淨的 WebView（會讓 WebKit 重新建立一個空目錄）
-                    if self.webViews[storeID] == nil, self.accounts.indices.contains(index) {
-                        self.select(index)
+                    if self.webViews[storeID] == nil, let idx = self.accounts.firstIndex(where: { $0.storeID == storeID }), idx == self.current {
+                        self.select(idx)
                     }
                     done?(removed, detail)
                 }
@@ -2465,8 +2613,8 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         let group = DispatchGroup()
         for c in cookies { group.enter(); store.httpCookieStore.setCookie(c) { group.leave() } }
         group.notify(queue: .main) { [weak self] in
-            guard let self else { return }
-            self.accounts[idx].loggedIn = true
+            guard let self, let idx = self.accounts.firstIndex(where: { $0.storeID == acc.storeID }) else { return }
+            self.accounts[idx].loggedIn = false
             if email.contains("@") { self.accounts[idx].email = email }
             if !profileDir.isEmpty { self.accounts[idx].profileDir = profileDir }
             Store.save(self.accounts)
@@ -2668,11 +2816,13 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
 
         statusLabel.stringValue = "正在解密 \(p.dir) 的 cookie…"
         let dir = p.dir
+        guard accounts.indices.contains(idx) else { return }
+        let targetID = accounts[idx].storeID
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let cookies = try ChromeCookies.cookies(for: dir)
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, let idx = self.accounts.firstIndex(where: { $0.storeID == targetID }) else { return }
                     self.rebuildCards()
                     self.install(cookies: cookies, into: idx, source: " \(dir) ", email: p.email, profileDir: dir)
                     self.buildMenu()
@@ -2753,6 +2903,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
     /// init 階段（`app.run()` 之前）呼叫 activate 常被系統忽略，導致 App 一直
     /// `active=false`、本地監視器收不到 ⌘n、熱鍵完全失效。
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if RESOURCE_SELFTEST { return }
         activateAppRetry()
         // 全域熱鍵的回呼：先查 DOM 焦點（輸入框內放行），再切帳號
         globalHotKeys.onPress = { [weak self] n in
@@ -2761,33 +2912,49 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
         // 全域熱鍵「始終註冊」：回呼裡會再檢查 NSApp.isActive，只有前台才切。
         // macOS 14 上 App 自激活不可靠（active/resign 反覆橫跳），若改成「active 時
         // 註冊、resign 時註銷」，熱鍵會跟著一起失效。始終註冊 + 回呼判斷 active 最穩。
-        globalHotKeys.register(count: accounts.count)
+        if NSApp.isActive { globalHotKeys.register(slots: accounts.map(\.slot)) }
     }
 
     /// 診斷：App 成為 active（key app）時記一筆，方便追蹤激活狀態。
     func applicationDidBecomeActive(_ notification: Notification) {
+        if !RESOURCE_SELFTEST { globalHotKeys.register(slots: accounts.map(\.slot)) }
         emit("APP_ACTIVE keyWindow=\(window.isKeyWindow) canBecomeKey=\(window.canBecomeKey)")
     }
 
     func applicationWillResignActive(_ notification: Notification) {
+        globalHotKeys.unregister()
         emit("APP_RESIGN")
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        window.makeKeyAndOrderFront(nil)
-        activateAppRetry()
+        showWindow()
         return true
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let idx = accounts.firstIndex(where: { webViews[$0.storeID] === webView }) else { return }
+        let id = accounts[idx].storeID
+        let wasCurrent = idx == current && window.isVisible && !window.isMiniaturized
+        let recent = recoveryAt[id].map { Date().timeIntervalSince($0) < 60 } ?? false
+        releaseWebView(storeID: id, reason: "web-process-terminated")
+        if wasCurrent && !recent {
+            recoveryAt[id] = Date()
+            select(idx)
+            statusLabel.stringValue = "網頁程序已重新載入，請檢查未送出的內容"
+        } else if wasCurrent {
+            statusLabel.stringValue = "網頁程序再次中斷，請按 ⌘R 重載"
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView.url?.host?.contains("muse.ai") == true,
+        if isMuseHost(webView.url?.host),
            let idx = accounts.firstIndex(where: { webViews[$0.storeID] === webView }) {
             scheduleFingeremit(for: idx)
             scheduleLoginProbe(for: idx)
             scheduleAvatarCapture(for: idx)
             scheduleComposerFocus(for: idx)   // 頁面載完才有 composer，這裡再試一次
         }
-        if AVATAR_SLOT != nil && !avatarFired && webView.url?.host?.contains("muse.ai") == true {
+        if AVATAR_SLOT != nil && !avatarFired && isMuseHost(webView.url?.host) {
             avatarFired = true
             let wait = Double(ProcessInfo.processInfo.environment["MUSE_PROBE_WAIT"] ?? "12") ?? 12
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
@@ -2918,7 +3085,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
                 }
             }
         }
-        if WHO_SLOT != nil && !importFired && webView.url?.host?.contains("muse.ai") == true {
+        if WHO_SLOT != nil && !importFired && isMuseHost(webView.url?.host) {
             importFired = true
             let wait = Double(ProcessInfo.processInfo.environment["MUSE_PROBE_WAIT"] ?? "12") ?? 12
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
@@ -2968,7 +3135,7 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             }
         }
 
-        if PROBE_MODE && !importFired && webView.url?.host?.contains("muse.ai") == true {
+        if PROBE_MODE && !importFired && isMuseHost(webView.url?.host) {
             importFired = true
             let wait = Double(ProcessInfo.processInfo.environment["MUSE_PROBE_WAIT"] ?? "8") ?? 8
             emit("PROBE wait=\(wait)s")
@@ -3088,14 +3255,18 @@ final class Controller: NSObject, WKNavigationDelegate, NSApplicationDelegate, N
             }
         }
 
-        guard let t = webView.title, !t.isEmpty, current < accounts.count else { return }
+        guard let t = webView.title, !t.isEmpty, accounts.indices.contains(current),
+              webViews[accounts[current].storeID] === webView else { return }
         statusLabel.stringValue = subtitle(for: current)
     }
 
     /// 狀態列主文字。`accounts.json` 讀不懂時把「不寫入」掛在後面——
     /// 使用者改名字、匯入、刪帳號都會「看起來成功」，不講清楚會被當成 bug 回報。
     func subtitle(for index: Int) -> String {
-        let base = "⌘\(accounts[index].slot) 切換 · \(accounts[index].name)"
+        let acc = accounts[index]
+        let state = loginStates[acc.storeID] ?? "unknown"
+        let label = state == "signedIn" ? "頁面顯示已登入" : state == "signedOut" ? "請登入" : "登入狀態待確認"
+        let base = "⌘\(acc.slot) 切換 · \(acc.name) · \(label) · 網頁 \(webViews.count)"
         guard Store.frozen else { return base }
         return base + " · ⚠︎ 資料檔毀損，本次不寫入"
     }
@@ -3171,7 +3342,7 @@ enum InstanceLock {
 
     /// 取排他鎖。成功回傳 fd（**保持開啟就等於持鎖**，不可 close），失敗回傳 nil。
     static func acquire() -> Int32? {
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return nil }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
         ftruncate(fd, 0)
@@ -3220,6 +3391,7 @@ func activateAppRetry() {
 let SNAPSHOT = ProcessInfo.processInfo.environment["MUSE_SNAPSHOT"] == "1"
 /// 示範／截圖模式：搭配 `MUSE_STATE_DIR` 指向假資料，不做登入探測與指紋取樣
 let DEMO = ProcessInfo.processInfo.environment["MUSE_DEMO"] == "1"
+let RESOURCE_SELFTEST = DEMO && ProcessInfo.processInfo.environment["MUSE_RESOURCE_SELFTEST"] == "1" && ProcessInfo.processInfo.environment["MUSE_STATE_DIR"] != nil
 let IMPORT_FILE = ProcessInfo.processInfo.environment["MUSE_IMPORT_FILE"]
 let IMPORT_ACCOUNT = ProcessInfo.processInfo.environment["MUSE_IMPORT_ACCOUNT"] ?? "1"
 let CHROME_APPLY = ProcessInfo.processInfo.environment["MUSE_CHROME_APPLY"]
@@ -3273,7 +3445,9 @@ enum Log {
         try? fm.createDirectory(at: url.deletingLastPathComponent(),
                                 withIntermediateDirectories: true)
         rotateIfNeeded()
-        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
+        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.appendingPathExtension("1").path)
         handle = try? FileHandle(forWritingTo: url)
         _ = try? handle?.seekToEndOfFile()
     }
@@ -3352,19 +3526,18 @@ if !READONLY_CLI {
 if ENV["MUSE_STORE_SELFTEST"] == "1" {
     let list = Store.load()
     emit("STORE_SELFTEST begin accounts=\(list.count) rounds=200")
-    // 故意製造「檔案被外部改過」：只在結尾多一個換行，內容不變。
-    // 下一次 Store.save 應該出聲（STORE_CONFLICT），然後照常覆寫。
-    if var raw = try? String(contentsOf: Store.file, encoding: .utf8) {
-        raw += "\n"
-        try? raw.data(using: .utf8)?.write(to: Store.file, options: .atomic)
-        emit("STORE_SELFTEST injected external change")
-    }
     for i in 0..<200 {
         Store.save(list)
         if i % 50 == 0 { emit("  wrote \(i)") }
     }
-    let ok = (try? Data(contentsOf: Store.file)).flatMap { try? JSONDecoder().decode([Account].self, from: $0) } != nil
-    emit("STORE_SELFTEST done readable=\(ok) bytes=\((try? Data(contentsOf: Store.file))?.count ?? -1)")
+    let readable = (try? Data(contentsOf: Store.file)).flatMap { try? JSONDecoder().decode([Account].self, from: $0) } != nil
+    guard var raw = try? Data(contentsOf: Store.file) else { exit(8) }
+    raw.append(10)
+    do { try raw.write(to: Store.file, options: .atomic) } catch { exit(8) }
+    Store.save(list)
+    let preserved = (try? Data(contentsOf: Store.file)) == raw && Store.frozen
+    let ok = readable && preserved
+    emit("STORE_SELFTEST readable=\(readable) conflictPreserved=\(preserved) result=\(ok ? "PASS" : "FAIL")")
     exit(ok ? 0 : 8)
 }
 
@@ -3381,13 +3554,13 @@ if ENV["MUSE_STORE_BROKEN_TEST"] == "1" {
     Store.save(list)                       // 應該被 frozen 擋下
     let afterSave = (try? Data(contentsOf: Store.file)) ?? Data()
     let unchanged = afterLoad == before && afterSave == before
-    let pass = !before.isEmpty && Store.frozen && backupOK && backupSame && unchanged && list.count == 2
+    let pass = Store.frozen && backupOK && backupSame && unchanged && list.count == 2
     emit("STORE_BROKEN_TEST unchanged=\(unchanged) result=\(pass ? "PASS" : "FAIL")")
     exit(pass ? 0 : 8)
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(RESOURCE_SELFTEST ? .accessory : .regular)
 
 // 命令列自測：列出 Chrome Profile
 if ProcessInfo.processInfo.environment["MUSE_CHROME_LIST"] == "1" {
@@ -3403,23 +3576,64 @@ if ProcessInfo.processInfo.environment["MUSE_CHROME_LIST"] == "1" {
     exit(0)
 }
 
-// 命令列自測：直接解密某個 Profile 的 muse cookie
-if let dir = ProcessInfo.processInfo.environment["MUSE_CHROME_IMPORT"] {
-    do {
-        let cookies = try ChromeCookies.cookies(for: dir)
-        emit("CHROME_IMPORT dir=\(dir) cookies=\(cookies.count)")
-        for c in cookies where c.name.contains("hatch") || c.name.contains("sess") {
-            emit("  \(c.domain) \(c.name) = \(c.value.prefix(12))…")
-        }
-        exit(0)
-    } catch {
-        emit("CHROME_IMPORT_ERR \(error.localizedDescription)")
-        exit(9)
-    }
+// Deprecated diagnostic: never print or export session credentials.
+if ProcessInfo.processInfo.environment["MUSE_CHROME_IMPORT"] != nil {
+    emit("CHROME_IMPORT diagnostic disabled")
+    exit(3)
 }
 
 let controller = Controller()
 app.delegate = controller
+
+if RESOURCE_SELFTEST {
+    guard controller.accounts.count == 2 else { emit("RESOURCE_SELFTEST FAIL fixture"); exit(8) }
+    let first = controller.accounts[0].storeID
+    let second = controller.accounts[1].storeID
+    func check(_ condition: Bool, _ label: String) {
+        emit("RESOURCE_SELFTEST \(label)=\(condition ? "PASS" : "FAIL")")
+        if !condition { exit(8) }
+    }
+    func later(_ seconds: Double, _ body: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: body)
+    }
+    later(1.5) {
+        guard let w = controller.webViews[first] else { exit(8) }
+        w.evaluateJavaScript("document.querySelector('textarea').value='demo-draft'") { _, err in
+            check(err == nil, "fixture")
+            controller.select(1)
+            later(1.0) {
+                check(controller.webViews[first] != nil && controller.webViews[second] != nil, "draft_protected")
+                check(controller.webViews[first]?.configuration.websiteDataStore !== controller.webViews[second]?.configuration.websiteDataStore, "isolated_stores")
+                w.evaluateJavaScript("document.querySelector('textarea').value=''") { _, err in
+                    check(err == nil, "clear_fixture")
+                    controller.releaseIdleWebViews()
+                    later(1.0) {
+                        check(controller.webViews[first] == nil && controller.webViews[second] != nil, "idle_released")
+                        controller.select(0)
+                        later(1.0) {
+                            check(controller.webViews[first] != nil && controller.webViews[first] !== w, "recreated")
+                            controller.releaseIdleWebViews()
+                            controller.window.orderOut(nil)
+                            controller.releaseIdleWebViews()
+                            later(1.0) {
+                                check(controller.webViews.isEmpty, "hidden_released")
+                                controller.window.orderBack(nil)
+                                controller.restoreCurrentIfNeeded()
+                                later(1.0) {
+                                    check(controller.webViews[first] != nil, "window_restored")
+                                    emit("RESOURCE_SELFTEST PASS")
+                                    exit(0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    later(25) { emit("RESOURCE_SELFTEST FAIL timeout"); exit(8) }
+    app.run()
+}
 
 // 命令列自測：檢查選單列項目結構
 if ProcessInfo.processInfo.environment["MUSE_STATUS_TEST"] == "1" {

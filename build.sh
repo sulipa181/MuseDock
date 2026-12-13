@@ -30,8 +30,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>MuseDock</string>
   <key>CFBundleIdentifier</key><string>local.sulipa.musedock</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>0.5</string>
-  <key>CFBundleShortVersionString</key><string>0.21.2</string>
+  <key>CFBundleVersion</key><string>0.22.0</string>
+  <key>CFBundleShortVersionString</key><string>0.22.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>MuseDock</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -46,7 +46,7 @@ codesign -s - --force "$APP" 2>/dev/null || echo "（未簽章，仍可本機執
 echo "✓ 完成：$(pwd)/$APP"
 
 # 同步一份到 /Applications，讓 Spotlight 與 Dock 找得到（失敗不中斷）
-if [[ -w /Applications ]]; then
+if [[ "${MUSE_SKIP_INSTALL:-0}" != "1" && -w /Applications ]]; then
   rm -rf "/Applications/MuseDock.app"
   cp -R "$APP" "/Applications/MuseDock.app" 2>/dev/null \
     && echo "✓ 已同步到 /Applications/MuseDock.app"

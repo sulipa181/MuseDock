@@ -3,3 +3,6 @@ MuseDock.app/
 *.log
 *.zip
 refs/
+
+test-state.*/
+backups/
